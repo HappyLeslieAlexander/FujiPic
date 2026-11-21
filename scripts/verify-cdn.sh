@@ -91,7 +91,23 @@ echo "      cache header: ${cache_state:-not provided by this CDN}"
 echo "== 4. HEAD / Range / 304 =="
 head_status=$(curl -sS -I -o "$tmpdir/head" -w '%{http_code}' "$image_url")
 check "HEAD status" "200" "$head_status"
-etag=$(awk -F': ' 'tolower($1)=="etag"{print $2}' "$tmpdir/head" | tr -d '\r' | head -1)
+etag=$(awk '
+  { sub(/\r$/, "") }
+  /^HTTP\// { etag = ""; next }
+  {
+    pos = index($0, ":")
+    if (pos > 0) {
+      name = tolower(substr($0, 1, pos - 1))
+      sub(/[ \t]+$/, "", name)
+      if (name == "etag") {
+        val = substr($0, pos + 1)
+        gsub(/^[ \t]+|[ \t]+$/, "", val)
+        etag = val
+      }
+    }
+  }
+  END { print etag }
+' "$tmpdir/head")
 range_status=$(curl -sS -o "$tmpdir/range" -w '%{http_code}' -H 'Range: bytes=0-9' "$image_url")
 check "Range status" "206" "$range_status"
 check "Range length" "10" "$(wc -c < "$tmpdir/range" | tr -d ' ')"
@@ -101,7 +117,30 @@ if [[ -n "$etag" ]]; then
 fi
 
 echo "== 5. API responses are not cached =="
-api_cc=$(curl -sS -D - -o /dev/null -H "@$tmpdir/auth-header" "$PIC_BASE/api/v1/me" | awk -F': ' 'tolower($1)=="cache-control"{print $2}' | tr -d '\r')
+api_cc=$(curl -sS -D - -o /dev/null -H "@$tmpdir/auth-header" "$PIC_BASE/api/v1/me" | awk '
+  { sub(/\r$/, "") }
+  /^HTTP\// { cc = ""; next }
+  {
+    pos = index($0, ":")
+    if (pos > 0) {
+      name = tolower(substr($0, 1, pos - 1))
+      sub(/[ \t]+$/, "", name)
+      if (name == "cache-control") {
+        val = substr($0, pos + 1)
+        gsub(/^[ \t]+|[ \t]+$/, "", val)
+        val = tolower(val)
+        if (val != "") {
+          if (cc == "") {
+            cc = val
+          } else if (cc != val) {
+            cc = cc ", " val
+          }
+        }
+      }
+    }
+  }
+  END { print cc }
+')
 check "API Cache-Control" "no-store" "$api_cc"
 
 echo "== 6. delete and verify origin 404 =="
@@ -111,9 +150,13 @@ python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join([d[
 while IFS= read -r target; do
   after_status="000"
   for attempt in {1..12}; do
-    after_status=$(curl --max-time 15 -sS -o /dev/null -w '%{http_code}' "$target")
+    if ! after_status=$(curl --max-time 15 -sS -o /dev/null -w '%{http_code}' "$target"); then
+      after_status="000"
+    fi
     [[ "$after_status" == "404" ]] && break
-    sleep 5
+    if [[ "$attempt" -lt 12 ]]; then
+      sleep 5
+    fi
   done
   check "image after delete ($target)" "404" "$after_status"
 done < "$tmpdir/urls"

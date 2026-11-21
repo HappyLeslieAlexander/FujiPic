@@ -17,7 +17,7 @@ resource.setrlimit(resource.RLIMIT_FSIZE, (16 << 20, 16 << 20))
 resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 if sys.platform == 'linux':
-    resource.setrlimit(resource.RLIMIT_AS, (1536 << 20, 1536 << 20))
+    resource.setrlimit(resource.RLIMIT_AS, (1280 << 20, 1280 << 20))
 
 from PIL import Image, ImageOps, ImageCms
 from defusedxml import ElementTree
@@ -72,7 +72,6 @@ def svg_document(path, pixels, dimension):
     stack = [(root, 0)]
     ids = {}
     uses = []
-    normalized = False
     for element in root.iter():
         identifier = element.attrib.get('id')
         if identifier:
@@ -91,13 +90,11 @@ def svg_document(path, pixels, dimension):
             uses.append(element)
         if element is root and element.get('version') in ('1.0', '1.1', '2.0'):
             del element.attrib['version']
-            normalized = True
         if 'style' in element.attrib:
             value = element.attrib.pop('style')
             if len(value) > 65536:
                 raise SvgComplexity()
             element.attrib.update(static_paint_style(value))
-            normalized = True
         for name, value in element.attrib.items():
             if len(value) > 65536:
                 raise SvgComplexity()
@@ -132,8 +129,7 @@ def svg_document(path, pixels, dimension):
                 raise SvgComplexity()
             element.tag = '{'+SVG_NS+'}g'
             XML.SubElement(element, target.tag, {k: v for k, v in target.attrib.items() if k != 'id'})
-    if uses or normalized:
-        data = XML.tostring(root, encoding='utf-8')
+    data = XML.tostring(root, encoding='utf-8')
     def length(value):
         if value is None:
             return None
@@ -153,12 +149,23 @@ def svg_document(path, pixels, dimension):
     dimensions(width, height, pixels, dimension)
     return data, math.ceil(width), math.ceil(height)
 
+RAW_MAGICS = (
+    b'II*\x00', b'MM\x00*', b'II+\x00', b'MM\x00+',
+    b'IIU\x00', b'IIRO', b'IIRS', b'MMOR',
+    b'II\x1a\x00', b'FUJIFILMCCD-RAW ', b'FOVb', b'\x00MRM',
+    b'IIII', b'MMMM',
+)
+
 def open_raw(path, fmt, pixels, dimension):
     import rawpy
     # Validate a raw container hint as well as asking LibRaw to actually open it.
     with open(path, 'rb') as source:
         head = source.read(16)
-    if fmt == 'cr2' and head[8:12] != b'CR\x02\x00':
+    if len(head) < 16:
+        raise ValueError('empty or truncated raw')
+    if fmt == 'raw' and not (head.startswith(RAW_MAGICS) or head[4:8] == b'ftyp'):
+        raise ValueError('not raw')
+    if fmt == 'cr2' and (head[:4] not in (b'II*\x00', b'MM\x00*') or head[8:12] != b'CR\x02\x00'):
         raise ValueError('not CR2')
     if fmt in ('nef', 'dng'):
         if head[:4] not in (b'II*\x00', b'MM\x00*'):
@@ -166,9 +173,10 @@ def open_raw(path, fmt, pixels, dimension):
         # Only inspect the bounded first IFD. A generic TIFF image loader often
         # cannot open sensor data; it must not gate valid NEF/DNG containers.
         with open(path, 'rb') as file:
+            file_size = os.fstat(file.fileno()).st_size
             order = '<' if head[:2] == b'II' else '>'
             offset = struct.unpack(order+'I', head[4:8])[0]
-            if offset < 8 or offset > os.fstat(file.fileno()).st_size-2:
+            if offset < 8 or offset > file_size-2:
                 raise ValueError('invalid IFD')
             file.seek(offset)
             count = struct.unpack(order+'H', file.read(2))[0]
@@ -178,14 +186,25 @@ def open_raw(path, fmt, pixels, dimension):
             if len(entries) != count*12:
                 raise ValueError('truncated IFD')
             found = False
+            seen = set()
             for index in range(count):
                 entry = entries[index*12:(index+1)*12]
                 tag, kind, number = struct.unpack(order+'HHI', entry[:8])
-                if fmt == 'dng' and tag == 50706 and kind == 1 and number == 4:
-                    found = entry[8] == 1
-                if fmt == 'nef' and tag == 271 and kind == 2 and 5 <= number <= 128:
-                    file.seek(struct.unpack(order+'I', entry[8:])[0])
-                    found = file.read(number).upper().startswith(b'NIKON')
+                if fmt == 'dng' and tag == 50706:
+                    if tag in seen:
+                        raise ValueError('duplicate DNGVersion tag')
+                    seen.add(tag)
+                    if kind == 1 and number == 4:
+                        found = entry[8] == 1
+                if fmt == 'nef' and tag == 271:
+                    if tag in seen:
+                        raise ValueError('duplicate Make tag')
+                    seen.add(tag)
+                    if kind == 2 and 5 <= number <= 128:
+                        make_offset = struct.unpack(order+'I', entry[8:])[0]
+                        if make_offset <= file_size - number:
+                            file.seek(make_offset)
+                            found = file.read(number).upper().startswith(b'NIKON')
             if not found:
                 raise ValueError('raw format mismatch')
     # LibRaw also reports "unsupported" for unrelated bytes; it cannot
@@ -198,6 +217,14 @@ def open_raw(path, fmt, pixels, dimension):
         raw.close()
         raise
     return raw
+
+def oriented_size(image):
+    width, height = image.size
+    if image.format == 'TIFF' and 274 in getattr(image, 'tag_v2', {}):
+        return width, height
+    if image.getexif().get(274) in (5, 6, 7, 8):
+        return height, width
+    return width, height
 
 def decode(op, path, fmt, output, pixels, dimension):
     Image.MAX_IMAGE_PIXELS = pixels
@@ -228,26 +255,54 @@ def decode(op, path, fmt, output, pixels, dimension):
         image = Image.open(path)
         if image.format != {'avif': 'AVIF', 'bmp': 'BMP', 'tiff': 'TIFF'}[fmt]:
             raise ValueError('format mismatch')
-        width, height = image.size
-        dimensions(width, height, pixels, dimension)
         if fmt == 'tiff' and (50706 in image.tag_v2 or image.tag_v2.get(262) in (32803, 34892)):
             raise ValueError('raw must use raw decoder')
         if fmt == 'avif' and getattr(image, 'n_frames', 1) != 1:
             raise UnsupportedFeature('animated AVIF not supported')
+        width, height = oriented_size(image)
+        dimensions(width, height, pixels, dimension)
         if op == 'inspect':
             image.verify()
             return {'format': fmt, 'width': width, 'height': height}
         # TIFF intentionally renders only the first page; other pages remain in
         # the original download and cannot multiply conversion work.
         image.seek(0)
-    image = ImageOps.exif_transpose(image)
-    image.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+        image.load()
+        image = ImageOps.exif_transpose(image)
+        width, height = image.size
+        dimensions(width, height, pixels, dimension)
     profile = image.info.get('icc_profile')
-    alpha = image.getchannel('A') if 'A' in image.getbands() else None
+    has_transparency = 'transparency' in image.info or getattr(image, 'has_transparency_data', False)
+    if image.mode == 'P':
+        image = image.convert('RGBA' if has_transparency else 'RGB')
+    elif image.mode in ('PA', 'Pa'):
+        image = image.convert('RGBA')
+    elif image.mode == 'RGBa':
+        image = image.convert('RGBA')
+    elif image.mode == 'La':
+        image = image.convert('LA')
+    elif image.mode == '1':
+        image = image.convert('RGBA' if has_transparency else 'L')
+    elif has_transparency and image.mode in ('L', 'RGB'):
+        image = image.convert('RGBA')
+    image.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+    alpha = image.getchannel('A') if 'A' in image.getbands() and image.mode != 'LAB' else None
     if profile:
         if len(profile) > 1 << 20:
             raise ValueError('ICC too large')
-        image = ImageCms.profileToProfile(image, ImageCms.ImageCmsProfile(io.BytesIO(profile)), ImageCms.createProfile('sRGB'), outputMode='RGB')
+        src_profile = ImageCms.ImageCmsProfile(io.BytesIO(profile))
+        if image.mode == 'LA':
+            image = image.convert('L')
+        elif image.mode in ('RGBA', 'RGBa', 'RGBX'):
+            image = image.convert('RGB')
+        color_space = (getattr(getattr(src_profile, 'profile', None), 'xcolor_space', '') or '').strip().upper()
+        if color_space == 'RGB' and image.mode != 'RGB':
+            image = image.convert('RGB')
+        elif color_space == 'GRAY' and image.mode not in ('L', 'I;16', 'I;16L', 'I;16B'):
+            image = image.convert('L')
+        elif image.mode not in ('L', 'RGB', 'CMYK', 'LAB', 'YCbCr', 'I;16', 'I;16L', 'I;16B'):
+            image = image.convert('RGB')
+        image = ImageCms.profileToProfile(image, src_profile, ImageCms.createProfile('sRGB'), outputMode='RGB')
         if alpha is not None:
             image.putalpha(alpha)
     else:

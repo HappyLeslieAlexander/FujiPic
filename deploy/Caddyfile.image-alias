@@ -4,6 +4,14 @@
 https://{$IMAGE_ALIAS_HOST}:443 {
 	tls {$IMAGE_ALIAS_CERT} {$IMAGE_ALIAS_KEY}
 	import /etc/caddy/fujipic-cloudflare-ips.caddy
+
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+
 	@alias_image_read {
 		path /i/*
 		method GET HEAD

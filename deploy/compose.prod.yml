@@ -20,7 +20,7 @@ services:
         max-size: "10m"
         max-file: "3"
     tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777
+      - /tmp:rw,noexec,nosuid,nodev,size=${APP_TMPFS_SIZE:-512m},mode=1777
     restart: unless-stopped
     environment:
       APP_ENV: production
@@ -29,6 +29,8 @@ services:
       PUBLIC_BASE_ALIASES: ${PUBLIC_BASE_ALIASES:-}
       DATABASE_PATH: /data/fujipic.db
       TMP_DIR: /data/tmp
+      GOMEMLIMIT: 1536MiB
+      GOMAXPROCS: "1"
       STORAGE_DRIVER: s3
       # AWS S3 can leave this empty; OCI uses its S3 compatibility endpoint.
       S3_ENDPOINT: ${S3_ENDPOINT:-}
@@ -40,6 +42,8 @@ services:
       # Optional: enables admin-managed custom storage buckets.
       STORAGE_ENCRYPTION_KEY: ${STORAGE_ENCRYPTION_KEY:-}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-10485760}
+      MAX_IMAGE_PIXELS: ${MAX_IMAGE_PIXELS:-50000000}
+      MAX_IMAGE_DIMENSION: ${MAX_IMAGE_DIMENSION:-12000}
       DEFAULT_QUOTA_BYTES: ${DEFAULT_QUOTA_BYTES:-1073741824}
       ALLOW_OPEN_REGISTRATION: ${ALLOW_OPEN_REGISTRATION:-false}
       TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
@@ -49,6 +53,9 @@ services:
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
       TRUST_PROXY: "true"
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:?set exact Caddy proxy CIDR; do not trust all sources}
+      # Keep X-Forwarded-For with the bundled Caddyfile (which strips CF-Connecting-IP).
+      # Do NOT set CLIENT_IP_HEADER=CF-Connecting-IP here unless using compose.cloudflare.yml
+      # or a peer-restricted Cloudflare Tunnel proxy that does not strip it.
       CLIENT_IP_HEADER: ${CLIENT_IP_HEADER:-X-Forwarded-For}
       ORIGIN_SHARED_SECRET: ${ORIGIN_SHARED_SECRET:?set ORIGIN_SHARED_SECRET}
       CDN_PURGE_PROVIDER: ${CDN_PURGE_PROVIDER:?set CDN_PURGE_PROVIDER explicitly}
@@ -63,8 +70,10 @@ services:
       - "8080"
 
   caddy:
-    image: caddy:2-alpine
-    # Read-only root; /data and /config stay writable via named volumes.
+    image: caddy:2.11.9-alpine
+    user: "65532:65532"
+    # Read-only root; /data and /config use non-root tmpfs for this :8080 HTTP origin.
+    # For persistent ACME certificates, mount a 65532:65532-owned volume instead.
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -76,7 +85,9 @@ services:
         max-size: "10m"
         max-file: "3"
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+      - /data:rw,noexec,nosuid,nodev,size=16m,uid=65532,gid=65532,mode=0700
+      - /config:rw,noexec,nosuid,nodev,size=16m,uid=65532,gid=65532,mode=0700
     restart: unless-stopped
     depends_on:
       - app
@@ -84,10 +95,6 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data
-      - caddy-config:/config
 
 volumes:
   fujipic-data:
-  caddy-data:
-  caddy-config:

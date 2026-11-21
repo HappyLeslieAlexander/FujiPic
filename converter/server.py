@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 MAX_INPUT = int(os.environ.get('MEDIA_MAX_BYTES', 100 << 20))
 MAX_PIXELS = int(os.environ.get('MEDIA_MAX_PIXELS', 50_000_000))
@@ -17,6 +18,8 @@ FORMATS = {'avif', 'bmp', 'tiff', 'svg', 'raw', 'nef', 'dng', 'cr2'}
 slot = threading.BoundedSemaphore(1)
 
 class Handler(http.server.BaseHTTPRequestHandler):
+    body_timeout = 30.0
+
     def setup(self):
         self.request.settimeout(10)
         super().setup()
@@ -24,18 +27,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def send_response(self, code, message=None):
+        self._response_started = True
+        super().send_response(code, message)
+
     def do_POST(self):
+        self._response_started = False
         self.connection.settimeout(30)
         if not slot.acquire(blocking=False):
-            self.send_response(503)
-            self.send_header('X-Media-Busy', '1')
-            self.send_header('Content-Length', '0')
-            self.end_headers()
+            try:
+                self.send_response(503)
+                self.send_header('X-Media-Busy', '1')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+            except OSError:
+                self.close_connection = True
             return
         try:
             self.process()
         except (OSError, ValueError, OverflowError):
-            self.send_error(400)
+            if self._response_started:
+                self.close_connection = True
+            else:
+                try:
+                    self.send_error(400)
+                except OSError:
+                    self.close_connection = True
         finally:
             slot.release()
 
@@ -52,14 +69,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         with tempfile.TemporaryDirectory(prefix='media-') as tmp:
             source, output, metadata = [Path(tmp) / name for name in ('input', 'output.png', 'metadata.json')]
+            deadline = time.monotonic() + self.body_timeout
+            read_chunk = getattr(self.rfile, 'read1', self.rfile.read)
             with source.open('wb') as file:
                 remaining = size
                 while remaining:
-                    chunk = self.rfile.read(min(65536, remaining))
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError('request body deadline exceeded')
+                    self.connection.settimeout(left)
+                    chunk = read_chunk(min(65536, remaining))
                     if not chunk:
                         raise ValueError('short body')
                     file.write(chunk)
                     remaining -= len(chunk)
+            self.connection.settimeout(30)
             with metadata.open('wb') as meta:
                 process = subprocess.Popen(
                     [sys.executable, '-I', str(Path(__file__).with_name('decode.py')), self.path[1:], str(source), fmt, str(output), str(pixels), str(dim)],

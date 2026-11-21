@@ -1,14 +1,13 @@
-# Origin server. TLS is terminated by the CDN in front of this service.
-# If the CDN connects over HTTPS, replace :8080 with your origin domain and
-# configure a certificate (or Cloudflare Tunnel / mTLS).
+# Generic HTTP origin. TLS is terminated by the CDN/proxy in front of this service.
+# For Cloudflare origin or Cloudflare Tunnel setups that rely on CF-Connecting-IP,
+# use Caddyfile.cloudflare (with cloudflare-ips.caddy) or a peer-restricted proxy.
 :8080 {
 	encode zstd gzip
 	request_body {
 		max_size 12MB
 	}
-	# Do not forward a client-supplied CDN client-IP header. The origin only
-	# accepts this header when the direct peer belongs to TRUSTED_PROXY_CIDRS,
-	# and Caddy generated X-Forwarded-For is handled in the app allow-list.
+	# Strip CF-Connecting-IP on this generic :8080 origin so untrusted callers cannot
+	# spoof it; Caddy's X-Forwarded-For is trusted only from TRUSTED_PROXY_CIDRS.
 	request_header {
 		-CF-Connecting-IP
 	}

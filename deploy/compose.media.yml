@@ -9,7 +9,7 @@ services:
       - media-socket:/run/media:ro
     depends_on:
       converter:
-        condition: service_started
+        condition: service_healthy
   converter:
     build:
       context: ..
@@ -24,6 +24,12 @@ services:
     pids_limit: 32
     restart: unless-stopped
     stop_grace_period: 90s
+    healthcheck:
+      test: ["CMD", "python", "-I", "-c", "import os, socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(2); s.connect(os.environ.get('MEDIA_SOCKET', '/run/media/decoder.sock')); s.close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=384m,mode=1777
     volumes:
