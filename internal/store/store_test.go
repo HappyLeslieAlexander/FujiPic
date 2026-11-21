@@ -8,6 +8,7 @@ import (
 	"math"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -1218,5 +1219,320 @@ func TestStorageBucketCapacityNearMaxInt64(t *testing.T) {
 	}
 	if _, err := s.ReserveStorageBucket(ctx, 1); !errors.Is(err, ErrBucketCapacity) {
 		t.Fatalf("reserve past MaxInt64 capacity = %v, want ErrBucketCapacity", err)
+	}
+}
+
+func TestUpdateStorageBucketPreservesDefaultNameInvariant(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	def, err := s.StorageBucketByID(ctx, model.DefaultBucketID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origName := def.Name
+
+	// Direct Store caller cannot rename bkt_default.
+	renamedDef := *def
+	renamedDef.Name = "Renamed Default"
+	if err := s.UpdateStorageBucket(ctx, &renamedDef); !errors.Is(err, ErrConflict) {
+		t.Fatalf("renaming default bucket = %v, want ErrConflict", err)
+	}
+	gotDef, err := s.StorageBucketByID(ctx, model.DefaultBucketID)
+	if err != nil || gotDef.Name != origName {
+		t.Fatalf("default bucket name changed to %+v, err=%v", gotDef, err)
+	}
+
+	// Updating other fields while preserving Name succeeds.
+	def.Priority = 7
+	def.MaxBytes = 500
+	def.Enabled = false
+	if err := s.UpdateStorageBucket(ctx, def); err != nil {
+		t.Fatalf("update default bucket settings: %v", err)
+	}
+
+	// Direct Store caller cannot create or rename a non-default bucket to defaultBucketName.
+	badCreate := &model.StorageBucket{
+		ID: "bkt_bad", Name: defaultBucketName, Region: "us-east-1", Bucket: "bad",
+		AccessKeyID: "k", SecretCiphertext: "c", Priority: 10, Enabled: true,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.CreateStorageBucket(ctx, badCreate); !errors.Is(err, ErrConflict) {
+		t.Fatalf("CreateStorageBucket with reserved default name = %v, want ErrConflict", err)
+	}
+
+	custom := &model.StorageBucket{
+		ID: "bkt_custom_guard", Name: "Custom Guard", Region: "us-east-1", Bucket: "cg",
+		AccessKeyID: "k", SecretCiphertext: "c", Priority: 10, Enabled: true,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.CreateStorageBucket(ctx, custom); err != nil {
+		t.Fatal(err)
+	}
+	custom.Name = defaultBucketName
+	if err := s.UpdateStorageBucket(ctx, custom); !errors.Is(err, ErrConflict) {
+		t.Fatalf("UpdateStorageBucket custom -> defaultBucketName = %v, want ErrConflict", err)
+	}
+}
+
+func TestPhysicalDeleteDeductsActiveImageSizeAndClamps(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	u := newUser(t, s, "phys-usage@example.com", "user")
+	if err := s.UpdateUserQuota(ctx, u.ID, 10000); err != nil {
+		t.Fatal(err)
+	}
+	custom := &model.StorageBucket{
+		ID: "bkt_phys", Name: "Phys", Region: "us-east-1", Bucket: "phys",
+		AccessKeyID: "k", SecretCiphertext: "c", Priority: 10, Enabled: true,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.CreateStorageBucket(ctx, custom); err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert two active images in bkt_default (one via NULL bucket_id) and two in bkt_phys,
+	// plus a soft-deleted tombstone in bkt_default and a detached tombstone (bucket_id NULL).
+	imgs := []*model.Image{
+		{ID: "img_d1", UserID: u.ID, BucketID: model.DefaultBucketID, ObjectKey: "i/d1.png", MIME: "image/png", SizeBytes: 100, SHA256: "sd1", Visibility: "public", CreatedAt: now},
+		{ID: "img_d2", UserID: u.ID, BucketID: "", ObjectKey: "i/d2.png", MIME: "image/png", SizeBytes: 40, SHA256: "sd2", Visibility: "public", CreatedAt: now},
+		{ID: "img_c1", UserID: u.ID, BucketID: custom.ID, ObjectKey: "i/c1.png", MIME: "image/png", SizeBytes: 80, SHA256: "sc1", Visibility: "public", CreatedAt: now},
+		{ID: "img_c2", UserID: u.ID, BucketID: custom.ID, ObjectKey: "i/c2.png", MIME: "image/png", SizeBytes: 30, SHA256: "sc2", Visibility: "public", CreatedAt: now},
+		{ID: "img_tomb", UserID: u.ID, BucketID: model.DefaultBucketID, ObjectKey: "i/tomb.png", MIME: "image/png", SizeBytes: 500, SHA256: "st1", Visibility: "public", CreatedAt: now},
+		{ID: "img_detached", UserID: u.ID, BucketID: "", ObjectKey: "i/det.png", MIME: "image/png", SizeBytes: 600, SHA256: "st2", Visibility: "public", CreatedAt: now},
+	}
+	for _, img := range imgs {
+		if err := s.InsertImage(ctx, img); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE images SET deleted_at = 1 WHERE id IN ('img_tomb', 'img_detached')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileUserUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileStorageBucketUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deleting tombstones must NOT change user or bucket counters.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM images WHERE id IN ('img_tomb', 'img_detached')`); err != nil {
+		t.Fatal(err)
+	}
+	gotU, _ := s.UserByID(ctx, u.ID)
+	gotDef, _ := s.StorageBucketByID(ctx, model.DefaultBucketID)
+	gotCust, _ := s.StorageBucketByID(ctx, custom.ID)
+	if gotU.UsedBytes != 250 || gotDef.UsedBytes != 140 || gotCust.UsedBytes != 110 {
+		t.Fatalf("after tombstone delete: user=%d def=%d cust=%d, want 250/140/110", gotU.UsedBytes, gotDef.UsedBytes, gotCust.UsedBytes)
+	}
+
+	// Deleting active img_d2 (NULL bucket_id) and img_c1 deducts exact size_bytes.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM images WHERE id IN ('img_d2', 'img_c1')`); err != nil {
+		t.Fatal(err)
+	}
+	gotU, _ = s.UserByID(ctx, u.ID)
+	gotDef, _ = s.StorageBucketByID(ctx, model.DefaultBucketID)
+	gotCust, _ = s.StorageBucketByID(ctx, custom.ID)
+	if gotU.UsedBytes != 130 || gotDef.UsedBytes != 100 || gotCust.UsedBytes != 30 {
+		t.Fatalf("after active delete: user=%d def=%d cust=%d, want 130/100/30", gotU.UsedBytes, gotDef.UsedBytes, gotCust.UsedBytes)
+	}
+
+	// Undercounted counters clamp cleanly at 0 without CHECK violation.
+	if _, err := s.db.ExecContext(ctx, `UPDATE users SET used_bytes = 5 WHERE id = ?`, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE storage_buckets SET used_bytes = 5 WHERE id = ?`, model.DefaultBucketID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM images WHERE id = 'img_d1'`); err != nil {
+		t.Fatalf("clamped physical delete failed: %v", err)
+	}
+	gotU, _ = s.UserByID(ctx, u.ID)
+	gotDef, _ = s.StorageBucketByID(ctx, model.DefaultBucketID)
+	if gotU.UsedBytes != 0 || gotDef.UsedBytes != 0 {
+		t.Fatalf("after clamped delete: user=%d def=%d, want 0/0", gotU.UsedBytes, gotDef.UsedBytes)
+	}
+}
+
+func TestPhysicalUserDeletionNullsHistoricalFKsAndDeductsActiveBytes(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().Unix()
+
+	victim := newUser(t, s, "victim-fk@example.com", "user")
+	keeper := newUser(t, s, "keeper-fk@example.com", "user")
+	for _, uid := range []string{victim.ID, keeper.ID} {
+		if err := s.UpdateUserQuota(ctx, uid, 10000); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := s.CreateInvite(ctx, &model.Invite{Code: "inv_v1", CreatedBy: &victim.ID, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ConsumeInvite(ctx, "inv_v1", victim.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddAudit(ctx, &model.AuditLog{ID: "aud_v1", ActorID: &victim.ID, Action: "upload", Target: "x", CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Active SVG with preview reservation, plus active PNG for keeper, plus soft-deleted tombstone for victim.
+	svg := &model.Image{ID: "img_v_svg", UserID: victim.ID, BucketID: model.DefaultBucketID, ObjectKey: "i/v.svg", MIME: "image/svg+xml", SizeBytes: 100, SHA256: "sv", Visibility: "public", CreatedAt: now}
+	tomb := &model.Image{ID: "img_v_tomb", UserID: victim.ID, BucketID: model.DefaultBucketID, ObjectKey: "i/vt.png", MIME: "image/png", SizeBytes: 400, SHA256: "vt", Visibility: "public", CreatedAt: now}
+	keepImg := &model.Image{ID: "img_k_png", UserID: keeper.ID, BucketID: model.DefaultBucketID, ObjectKey: "i/k.png", MIME: "image/png", SizeBytes: 55, SHA256: "sk", Visibility: "public", CreatedAt: now}
+	for _, img := range []*model.Image{svg, tomb, keepImg} {
+		if err := s.InsertImage(ctx, img); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE images SET deleted_at = 1 WHERE id = ?`, tomb.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileUserUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReconcileStorageBucketUsage(ctx); err != nil {
+		t.Fatal(err)
+	}
+	j, err := s.ClaimMedia(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReservePreview(ctx, *j, "i/v-prev.preview.png", 25); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompletePreview(ctx, *j); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, victim.ID); err != nil {
+		t.Fatalf("DELETE FROM users failed: %v", err)
+	}
+
+	b, err := s.StorageBucketByID(ctx, model.DefaultBucketID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.UsedBytes != 55 {
+		t.Fatalf("bucket used_bytes after user cascade = %d, want 55", b.UsedBytes)
+	}
+	invites, err := s.ListInvites(ctx, 10)
+	if err != nil || len(invites) != 1 || invites[0].CreatedBy != nil || invites[0].UsedBy != nil {
+		t.Fatalf("invites after user delete = %+v, %v", invites, err)
+	}
+	logs, err := s.ListAudit(ctx, 10)
+	if err != nil || len(logs) != 1 || logs[0].ActorID != nil || logs[0].Action != "upload" {
+		t.Fatalf("audit logs after user delete = %+v, %v", logs, err)
+	}
+}
+
+func TestConcurrentMultiConnWriteTxNoImmediateBusy(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "concurrent.db")
+
+	db1, err := db.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db1.Close()
+	db2, err := db.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+
+	s1 := New(db1)
+	s2 := New(db2)
+	now := time.Now().Unix()
+
+	admin1 := newUser(t, s1, "adm1@example.com", "admin")
+	admin2 := newUser(t, s1, "adm2@example.com", "admin")
+	_ = admin1
+	_ = admin2
+
+	const nItems = 20
+	users := make([]*model.User, nItems)
+	for i := 0; i < nItems; i++ {
+		users[i] = newUser(t, s1, fmt.Sprintf("u%02d@example.com", i), "user")
+		if err := s1.UpdateUserQuota(ctx, users[i].ID, 10000); err != nil {
+			t.Fatal(err)
+		}
+		img := &model.Image{
+			ID: fmt.Sprintf("img_conc_%02d", i), UserID: users[i].ID,
+			BucketID: model.DefaultBucketID, ObjectKey: fmt.Sprintf("i/2026/11/conc%02d.svg", i),
+			OriginalName: "conc.svg", MIME: "image/svg+xml", SizeBytes: 10,
+			Width: 1, Height: 1, SHA256: fmt.Sprintf("conc-sha-%02d", i),
+			Visibility: "public", CreatedAt: now,
+		}
+		if err := s1.InsertImage(ctx, img); err != nil {
+			t.Fatal(err)
+		}
+	}
+	custom := &model.StorageBucket{
+		ID: "bkt_conc", Name: "Concurrent", Region: "us-east-1", Bucket: "conc",
+		AccessKeyID: "k", SecretCiphertext: "c", Priority: 10, Enabled: true,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s1.CreateStorageBucket(ctx, custom); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, nItems*4)
+
+	// Worker A on s1: UpdateUserStatus + UpdateStorageBucket.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < nItems; i++ {
+			if err := s1.UpdateUserStatus(ctx, users[i].ID, "disabled"); err != nil {
+				errs <- fmt.Errorf("s1 UpdateUserStatus(%d): %w", i, err)
+				return
+			}
+			bCopy := *custom
+			bCopy.Priority = 10 + i
+			if err := s1.UpdateStorageBucket(ctx, &bCopy); err != nil {
+				errs <- fmt.Errorf("s1 UpdateStorageBucket(%d): %w", i, err)
+				return
+			}
+		}
+	}()
+
+	// Worker B on s2: SoftDeleteImage + ClaimMedia.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < nItems; i++ {
+			if _, err := s2.SoftDeleteImage(ctx, users[i].ID, fmt.Sprintf("img_conc_%02d", i)); err != nil {
+				errs <- fmt.Errorf("s2 SoftDeleteImage(%d): %w", i, err)
+				return
+			}
+			if _, err := s2.ClaimMedia(ctx); err != nil && !errors.Is(err, ErrNotFound) {
+				errs <- fmt.Errorf("s2 ClaimMedia(%d): %w", i, err)
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < nItems; i++ {
+		u, err := s1.UserByID(ctx, users[i].ID)
+		if err != nil || u.Status != "disabled" {
+			t.Fatalf("user %d = %+v, err=%v", i, u, err)
+		}
+	}
+	gotB, err := s1.StorageBucketByID(ctx, custom.ID)
+	if err != nil || gotB.Priority != 10+nItems-1 {
+		t.Fatalf("custom bucket = %+v, err=%v", gotB, err)
 	}
 }

@@ -19,35 +19,16 @@ import (
 // Open opens (and creates if needed) the SQLite database, enables WAL and
 // foreign keys, then applies any pending migrations.
 func Open(ctx context.Context, path string) (*sql.DB, error) {
-	if path == "" {
-		return nil, fmt.Errorf("database path is empty")
+	target, err := parseSQLiteTarget(path)
+	if err != nil {
+		return nil, err
 	}
-	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
-		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-			return nil, fmt.Errorf("create database directory: %w", err)
-		}
-		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-		if err != nil {
-			return nil, fmt.Errorf("create private database: %w", err)
-		}
-		err = file.Chmod(0o600)
-		closeErr := file.Close()
-		if err != nil {
+	if !target.inMemory && target.fsPath != "" {
+		if err := ensurePrivateDatabaseFile(target.fsPath); err != nil {
 			return nil, err
 		}
-		if closeErr != nil {
-			return nil, closeErr
-		}
 	}
-	dsn := path
-	if !strings.HasPrefix(dsn, "file:") {
-		dsn = "file:" + dsn
-	}
-	// These invariants must apply to every replacement connection as well as
-	// the initial one, even when the caller supplies unrelated pragmas.
-	dsn = addDSNParam(dsn, "_pragma", "busy_timeout(5000)")
-	dsn = addDSNParam(dsn, "_pragma", "journal_mode(WAL)")
-	dsn = addDSNParam(dsn, "_pragma", "foreign_keys(1)")
+	dsn := buildSQLiteDSN(target, true, false)
 	database, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -62,6 +43,12 @@ func Open(ctx context.Context, path string) (*sql.DB, error) {
 		database.Close()
 		return nil, err
 	}
+	if !target.inMemory && target.fsPath != "" {
+		if err := restrictDatabasePermissions(target.fsPath); err != nil {
+			database.Close()
+			return nil, err
+		}
+	}
 	return database, nil
 }
 
@@ -71,22 +58,17 @@ func Open(ctx context.Context, path string) (*sql.DB, error) {
 // read/write because reading a WAL database requires access to its shared
 // memory file, but no schema changes are performed.
 func OpenExisting(ctx context.Context, path string) (*sql.DB, error) {
-	if path == "" {
-		return nil, fmt.Errorf("database path is empty")
+	target, err := parseSQLiteTarget(path)
+	if err != nil {
+		return nil, err
 	}
-	if path == ":memory:" {
+	if target.inMemory {
 		return nil, fmt.Errorf("database path is in-memory")
 	}
-	dsn := path
-	if !strings.HasPrefix(dsn, "file:") {
-		dsn = "file:" + dsn
+	if target.fsPath == "" {
+		return nil, fmt.Errorf("database path is empty")
 	}
-	// mode=rw makes SQLite fail instead of silently creating a missing
-	// database. Override any caller-supplied mode for the same reason.
-	dsn = setDSNParam(dsn, "mode", "rw")
-	if !strings.Contains(dsn, "_pragma=busy_timeout") {
-		dsn = addDSNParam(dsn, "_pragma", "busy_timeout(5000)")
-	}
+	dsn := buildSQLiteDSN(target, false, true)
 	database, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -100,36 +82,157 @@ func OpenExisting(ctx context.Context, path string) (*sql.DB, error) {
 	return database, nil
 }
 
-// setDSNParam replaces every value of key in a file: URI query string.
-func setDSNParam(dsn, key, value string) string {
-	base, rawQuery := splitDSNQuery(dsn)
-	values := parseDSNQuery(rawQuery)
-	values.Set(key, value)
-	return base + "?" + values.Encode()
+type sqliteTarget struct {
+	uri      *url.URL
+	query    url.Values
+	fsPath   string
+	inMemory bool
 }
 
-// addDSNParam appends key=value without disturbing other query parameters.
-func addDSNParam(dsn, key, value string) string {
-	base, rawQuery := splitDSNQuery(dsn)
-	if rawQuery == "" {
-		return base + "?" + key + "=" + value
+func parseSQLiteTarget(raw string) (*sqliteTarget, error) {
+	if raw == "" {
+		return nil, fmt.Errorf("database path is empty")
 	}
-	return base + "?" + rawQuery + "&" + key + "=" + value
-}
-
-func splitDSNQuery(dsn string) (string, string) {
-	if i := strings.IndexByte(dsn, '?'); i >= 0 {
-		return dsn[:i], dsn[i+1:]
+	if raw == ":memory:" {
+		return &sqliteTarget{
+			uri:      &url.URL{Scheme: "file", Opaque: ":memory:"},
+			query:    url.Values{},
+			inMemory: true,
+		}, nil
 	}
-	return dsn, ""
-}
+	if !strings.HasPrefix(raw, "file:") {
+		u := &url.URL{Scheme: "file"}
+		if strings.HasPrefix(raw, "/") {
+			u.Path = raw
+		} else {
+			// Relative paths must use Opaque; Path without a leading slash serializes as "file://rel".
+			u.Opaque = (&url.URL{Path: raw}).EscapedPath()
+		}
+		return &sqliteTarget{
+			uri:    u,
+			query:  url.Values{},
+			fsPath: raw,
+		}, nil
+	}
 
-func parseDSNQuery(rawQuery string) url.Values {
-	values, err := url.ParseQuery(rawQuery)
+	u, err := url.Parse(raw)
 	if err != nil {
-		return url.Values{}
+		return nil, fmt.Errorf("parse database uri: %w", err)
 	}
-	return values
+	if u.User != nil || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) {
+		return nil, fmt.Errorf("unsupported database uri authority")
+	}
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("parse database uri query: %w", err)
+	}
+
+	var fsPath string
+	var inMemory bool
+	if u.Opaque != "" {
+		unescaped, err := url.PathUnescape(u.Opaque)
+		if err != nil {
+			return nil, fmt.Errorf("parse database uri path: %w", err)
+		}
+		if unescaped == ":memory:" {
+			inMemory = true
+		} else {
+			fsPath = unescaped
+		}
+	} else {
+		fsPath = u.Path
+	}
+	if strings.EqualFold(query.Get("mode"), "memory") {
+		inMemory = true
+		fsPath = ""
+	}
+	return &sqliteTarget{
+		uri:      u,
+		query:    query,
+		fsPath:   fsPath,
+		inMemory: inMemory,
+	}, nil
+}
+
+// buildSQLiteDSN enforces connection-level SQLite invariants on the parsed URI
+// so every replacement pool connection inherits them and caller query values
+// cannot disable busy_timeout, foreign_keys, WAL (when requested), or _txlock.
+func buildSQLiteDSN(target *sqliteTarget, wal bool, modeRW bool) string {
+	q := make(url.Values, len(target.query)+4)
+	for k, vals := range target.query {
+		q[k] = append([]string(nil), vals...)
+	}
+	if modeRW {
+		q.Set("mode", "rw")
+	}
+	q.Set("_txlock", "immediate")
+	q.Del("_busy_timeout")
+	q.Del("_timeout")
+	q.Del("_foreign_keys")
+	q.Del("_fk")
+	if wal {
+		q.Del("_journal_mode")
+		q.Del("_journal")
+	}
+
+	pragmas := make([]string, 0, len(q["_pragma"])+3)
+	for _, p := range q["_pragma"] {
+		if isSQLitePragma(p, "busy_timeout") || isSQLitePragma(p, "foreign_keys") || (wal && isSQLitePragma(p, "journal_mode")) {
+			continue
+		}
+		pragmas = append(pragmas, p)
+	}
+	pragmas = append(pragmas, "busy_timeout(5000)")
+	if wal {
+		pragmas = append(pragmas, "journal_mode(WAL)")
+	}
+	pragmas = append(pragmas, "foreign_keys(1)")
+	q["_pragma"] = pragmas
+
+	u := *target.uri
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func isSQLitePragma(raw, name string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == name {
+		return true
+	}
+	if !strings.HasPrefix(trimmed, name) || len(trimmed) <= len(name) {
+		return false
+	}
+	switch trimmed[len(name)] {
+	case '(', '=', ' ', '\t':
+		return true
+	default:
+		return false
+	}
+}
+
+func ensurePrivateDatabaseFile(fsPath string) error {
+	if err := os.MkdirAll(filepath.Dir(fsPath), 0o750); err != nil {
+		return fmt.Errorf("create database directory: %w", err)
+	}
+	file, err := os.OpenFile(fsPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("create private database: %w", err)
+	}
+	err = file.Chmod(0o600)
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+func restrictDatabasePermissions(fsPath string) error {
+	for _, p := range []string{fsPath, fsPath + "-wal", fsPath + "-shm"} {
+		if err := os.Chmod(p, 0o600); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("restrict database file permissions: %w", err)
+		}
+	}
+	return nil
 }
 
 // Migrate applies every embedded migration that has not been recorded yet.

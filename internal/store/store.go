@@ -40,6 +40,8 @@ var (
 
 const MaxActiveTokensPerUser = 50
 
+const defaultBucketName = "服务器默认存储"
+
 type Store struct {
 	db *sql.DB
 
@@ -222,6 +224,20 @@ func (s *Store) UpdateUserStatus(ctx context.Context, userID, status string) err
 		return err
 	}
 	defer tx.Rollback()
+
+	// Acquire SQLite's write lock before reading so a deferred transaction
+	// cannot fail later when upgrading to a write lock.
+	res, err := tx.ExecContext(ctx, `UPDATE users SET updated_at = updated_at WHERE id = ?`, userID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
 
 	var role, current string
 	if err := tx.QueryRowContext(ctx,
@@ -690,9 +706,24 @@ func (s *Store) softDeleteImage(ctx context.Context, userID, imageID string, pub
 }
 
 func softDeleteImageTx(ctx context.Context, tx *sql.Tx, userID, imageID string, publicBases ...string) (*model.Image, error) {
+	// Acquire SQLite's write lock before reading so a deferred transaction
+	// cannot fail later when upgrading to a write lock.
+	res, err := tx.ExecContext(ctx,
+		`UPDATE images SET deleted_at = deleted_at WHERE id = ? AND user_id = ?`, imageID, userID)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+
 	var img model.Image
 	var deleted sql.NullInt64
-	err := tx.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT id, user_id, COALESCE(bucket_id, ''), object_key, COALESCE(original_name, ''), mime, size_bytes, COALESCE(width, 0), COALESCE(height, 0),
 		       sha256, visibility, created_at, deleted_at
 		FROM images WHERE id = ? AND user_id = ?`, imageID, userID).
@@ -723,7 +754,7 @@ func softDeleteImageTx(ctx context.Context, tx *sql.Tx, userID, imageID string, 
 	if err := deleteMediaTx(ctx, tx, imageID, publicBases); err != nil {
 		return nil, err
 	}
-	res, err := tx.ExecContext(ctx,
+	res, err = tx.ExecContext(ctx,
 		`UPDATE images SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL`, ts, imageID)
 	if err != nil {
 		return nil, err
@@ -1085,6 +1116,9 @@ func (s *Store) ReconcileStorageBucketUsage(ctx context.Context) error {
 // CreateStorageBucket stores an administrator-configured bucket. The caller
 // encrypts the secret access key before calling this method.
 func (s *Store) CreateStorageBucket(ctx context.Context, b *model.StorageBucket) error {
+	if b.Name == defaultBucketName {
+		return fmt.Errorf("%w: default storage bucket name is reserved", ErrConflict)
+	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO storage_buckets(id, name, endpoint, region, bucket, access_key_id,
 		                            secret_ciphertext, force_path_style, max_bytes, used_bytes,
@@ -1160,7 +1194,45 @@ func (s *Store) scanStorageBucket(row rowScanner) (*model.StorageBucket, error) 
 
 // UpdateStorageBucket changes pool settings without touching credentials.
 func (s *Store) UpdateStorageBucket(ctx context.Context, b *model.StorageBucket) error {
-	res, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Acquire SQLite's write lock before reading so a deferred transaction
+	// cannot fail later when upgrading to a write lock.
+	res, err := tx.ExecContext(ctx,
+		`UPDATE storage_buckets SET updated_at = updated_at WHERE id = ?`, b.ID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+
+	var isDefault int
+	var currentName string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT is_default, name FROM storage_buckets WHERE id = ?`, b.ID).
+		Scan(&isDefault, &currentName); err != nil {
+		if isNoRows(err) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if isDefault != 0 && b.Name != currentName {
+		return fmt.Errorf("%w: default storage bucket cannot be renamed", ErrConflict)
+	}
+	if isDefault == 0 && b.Name == defaultBucketName {
+		return fmt.Errorf("%w: default storage bucket name is reserved", ErrConflict)
+	}
+
+	res, err = tx.ExecContext(ctx, `
 		UPDATE storage_buckets
 		SET name = ?, max_bytes = ?, priority = ?, enabled = ?, updated_at = ?
 		WHERE id = ? AND (? = 0 OR used_bytes <= ?)`,
@@ -1171,14 +1243,14 @@ func (s *Store) UpdateStorageBucket(ctx context.Context, b *model.StorageBucket)
 		}
 		return fmt.Errorf("update storage bucket: %w", err)
 	}
-	n, _ := res.RowsAffected()
+	n, err = res.RowsAffected()
+	if err != nil {
+		return err
+	}
 	if n == 0 {
-		if _, err := s.StorageBucketByID(ctx, b.ID); err != nil {
-			return err
-		}
 		return ErrBucketCapacity
 	}
-	return nil
+	return tx.Commit()
 }
 
 // ReserveStorageBucket atomically reserves size bytes in the first enabled

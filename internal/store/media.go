@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"math"
 	"strings"
 
 	"fujipic/internal/id"
@@ -71,42 +72,58 @@ func (s *Store) PreviewImage(ctx context.Context, key string) (*model.Image, err
 // A lease is longer than the entire bounded conversion operation. Every write
 // checks its token; an expired worker can never publish a newer worker's output.
 func (s *Store) ClaimMedia(ctx context.Context) (*MediaJob, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		j, retired, err := s.claimMediaOnce(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !retired {
+			return j, nil
+		}
+	}
+}
+
+func (s *Store) claimMediaOnce(ctx context.Context) (*MediaJob, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `UPDATE media_jobs SET next_attempt=next_attempt WHERE image_id=(SELECT image_id FROM media_jobs WHERE (state='pending' AND next_attempt<=?) OR (state='processing' AND lease_until<?) LIMIT 1)`, now(), now()); err != nil {
-		return nil, err
+	ts := now()
+	if _, err = tx.ExecContext(ctx, `UPDATE media_jobs SET next_attempt=next_attempt WHERE image_id=(SELECT image_id FROM media_jobs WHERE (state='pending' AND next_attempt<=?) OR (state='processing' AND lease_until<?) LIMIT 1)`, ts, ts); err != nil {
+		return nil, false, err
 	}
 	var j MediaJob
-	err = tx.QueryRowContext(ctx, `SELECT j.image_id,j.attempts FROM media_jobs j JOIN images i ON i.id=j.image_id WHERE i.deleted_at IS NULL AND ((j.state='pending' AND j.next_attempt<=?) OR (j.state='processing' AND j.lease_until<?)) ORDER BY j.next_attempt,j.image_id LIMIT 1`, now(), now()).Scan(&j.ImageID, &j.Attempts)
+	err = tx.QueryRowContext(ctx, `SELECT j.image_id,j.attempts FROM media_jobs j JOIN images i ON i.id=j.image_id WHERE i.deleted_at IS NULL AND ((j.state='pending' AND j.next_attempt<=?) OR (j.state='processing' AND j.lease_until<?)) ORDER BY j.next_attempt,j.image_id LIMIT 1`, ts, ts).Scan(&j.ImageID, &j.Attempts)
 	if isNoRows(err) {
-		return nil, ErrNotFound
+		return nil, false, ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := releaseMediaTx(ctx, tx, j.ImageID); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if j.Attempts >= 3 {
 		_, err = tx.ExecContext(ctx, `UPDATE media_jobs SET state='failed',error='attempt limit',lease='',lease_until=0 WHERE image_id=?`, j.ImageID)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if err = tx.Commit(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return nil, ErrNotFound
+		return nil, true, nil
 	}
 	j.Lease = id.Random(24)
 	j.Attempts++
-	_, err = tx.ExecContext(ctx, `UPDATE media_jobs SET state='processing',lease=?,lease_until=?,attempts=attempts+1 WHERE image_id=?`, j.Lease, now()+300, j.ImageID)
+	_, err = tx.ExecContext(ctx, `UPDATE media_jobs SET state='processing',lease=?,lease_until=?,attempts=attempts+1 WHERE image_id=?`, j.Lease, ts+300, j.ImageID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return &j, tx.Commit()
+	return &j, false, tx.Commit()
 }
 
 // Release an abandoned reservation and durably queue its unique object key.
@@ -151,14 +168,14 @@ func (s *Store) ReservePreview(ctx context.Context, j MediaJob, key string, size
 	if n, _ := res.RowsAffected(); n != 1 {
 		return ErrConflict
 	}
-	res, err = tx.ExecContext(ctx, `UPDATE users SET used_bytes=used_bytes+? WHERE id=(SELECT user_id FROM images WHERE id=?) AND status='active' AND used_bytes<=quota_bytes-?`, size, j.ImageID, size)
+	res, err = tx.ExecContext(ctx, `UPDATE users SET used_bytes=used_bytes+? WHERE id=(SELECT user_id FROM images WHERE id=?) AND status='active' AND quota_bytes>=0 AND used_bytes<=? AND used_bytes<=quota_bytes-?`, size, j.ImageID, math.MaxInt64-size, size)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return ErrQuotaExceeded
 	}
-	res, err = tx.ExecContext(ctx, `UPDATE storage_buckets SET used_bytes=used_bytes+? WHERE id=(SELECT COALESCE(NULLIF(bucket_id,''),'bkt_default') FROM images WHERE id=?) AND enabled=1 AND (max_bytes=0 OR used_bytes<=max_bytes-?)`, size, j.ImageID, size)
+	res, err = tx.ExecContext(ctx, `UPDATE storage_buckets SET used_bytes=used_bytes+? WHERE id=(SELECT COALESCE(NULLIF(bucket_id,''),'bkt_default') FROM images WHERE id=?) AND enabled=1 AND used_bytes<=? AND (max_bytes=0 OR used_bytes<=max_bytes-?)`, size, j.ImageID, math.MaxInt64-size, size)
 	if err != nil {
 		return err
 	}
