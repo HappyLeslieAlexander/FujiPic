@@ -3,11 +3,13 @@ package cdn
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -177,4 +179,71 @@ func TestGenericPurgeRejectsIncompleteResponse(t *testing.T) {
 			t.Fatalf("incomplete response acknowledged (oversized=%v)", oversized)
 		}
 	}
+}
+
+func TestCloudflareAndGenericRejectRedirects(t *testing.T) {
+	var targetHits atomic.Int64
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/leaked", http.StatusTemporaryRedirect)
+	}))
+	defer redir.Close()
+
+	cf := &Cloudflare{ZoneID: "z", Token: "tok", Endpoint: redir.URL}
+	if err := cf.Purge(context.Background(), "https://img.example.com/a.png"); err == nil {
+		t.Fatal("Cloudflare followed redirect")
+	}
+
+	gen := &Generic{Endpoint: redir.URL, Token: "tok"}
+	if err := gen.Purge(context.Background(), "https://img.example.com/a.png"); err == nil {
+		t.Fatal("Generic followed redirect")
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, redir.URL, nil)
+	resp, err := DefaultHTTPClient().Do(req)
+	if err != nil {
+		t.Fatalf("DefaultHTTPClient().Do = %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("DefaultHTTPClient status = %d, want 307", resp.StatusCode)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("redirect target was hit %d times, want 0", targetHits.Load())
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCloudflareEscapesZoneID(t *testing.T) {
+	var gotEscapedPath, gotRawQuery string
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotEscapedPath = r.URL.EscapedPath()
+			gotRawQuery = r.URL.RawQuery
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"success":true,"errors":[]}`)),
+				Request:    r,
+			}, nil
+		}),
+	}
+	cf := &Cloudflare{ZoneID: "abc/../other?x=1#frag", Token: "tok", Client: client}
+	if err := cf.Purge(context.Background(), "https://img.example.com/a.png"); err != nil {
+		t.Fatal(err)
+	}
+	wantPath := "/client/v4/zones/abc%2F..%2Fother%3Fx=1%23frag/purge_cache"
+	if gotEscapedPath != wantPath || gotRawQuery != "" {
+		t.Fatalf("EscapedPath=%q RawQuery=%q, want path=%q query=\"\"", gotEscapedPath, gotRawQuery, wantPath)
+	}
+	// Keep errors import used for any CheckRedirect check.
+	_ = errors.New
 }

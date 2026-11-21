@@ -343,3 +343,97 @@ func TestUploadStorageFailureReleasesBucketCapacity(t *testing.T) {
 		t.Fatalf("used_bytes = %d after storage failure, want 0", got.UsedBytes)
 	}
 }
+
+type cancelResolveBuckets struct {
+	BucketResolver
+	cancel func()
+}
+
+func (b *cancelResolveBuckets) Resolve(ctx context.Context, bucketID string) (storage.Store, error) {
+	b.cancel()
+	return nil, ctx.Err()
+}
+
+func TestDeletePostCommitSurvivesCanceledContext(t *testing.T) {
+	svc, st, _ := newTestService(t)
+	user := newTestUser(t, st)
+	res, err := svc.Upload(context.Background(), user, bytes.NewReader(testPNG(t)), "cancel-del.png", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	svc.Buckets = &cancelResolveBuckets{BucketResolver: svc.Buckets, cancel: cancel}
+
+	if err := svc.Delete(ctx, user.ID, res.Image.ID, "127.0.0.1"); err != nil {
+		t.Fatalf("Delete with post-commit cancellation = %v, want nil", err)
+	}
+	dels, err := st.PendingDeletes(context.Background(), 10)
+	if err != nil || len(dels) != 1 || dels[0].ObjectKey != res.Image.ObjectKey {
+		t.Fatalf("pending deletes = %+v, %v; want queued retry", dels, err)
+	}
+	logs, err := st.ListAudit(context.Background(), 10)
+	if err != nil || len(logs) != 1 || logs[0].Action != "image.delete" || logs[0].Target != res.Image.ID {
+		t.Fatalf("audit logs = %+v, %v; want image.delete", logs, err)
+	}
+}
+
+func TestDeleteAsAdminRejectsDemotedOrDisabledAdmin(t *testing.T) {
+	svc, st, objs := newTestService(t)
+	ctx := context.Background()
+	owner := newTestUser(t, st)
+	res, err := svc.Upload(ctx, owner, bytes.NewReader(testPNG(t)), "admin-del.png", "public")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Unix()
+	otherAdmin := &model.User{
+		ID: "usr_admin_keep", Email: "adm-keep@example.com", PasswordHash: "placeholder",
+		Role: "admin", Status: "active", QuotaBytes: 1 << 20, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.CreateUser(ctx, otherAdmin); err != nil {
+		t.Fatal(err)
+	}
+	admin := &model.User{
+		ID: "usr_admin", Email: "adm@example.com", PasswordHash: "placeholder",
+		Role: "admin", Status: "active", QuotaBytes: 1 << 20, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st.CreateUser(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateUserStatus(ctx, admin.ID, "disabled"); err != nil {
+		t.Fatal(err)
+	}
+
+	err = svc.DeleteAsAdmin(ctx, admin.ID, res.Image.ID, "127.0.0.1")
+	if err != ErrAdminRequired || !errors.Is(err, ErrAdminRequired) {
+		t.Fatalf("disabled admin DeleteAsAdmin = %v, want ErrAdminRequired", err)
+	}
+	if objs.Len() != 1 {
+		t.Fatalf("object deleted by disabled admin")
+	}
+
+	// Re-enable and demote to ordinary user.
+	if err := st.UpdateUserStatus(ctx, admin.ID, "active"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB().ExecContext(ctx, `UPDATE users SET role = 'user' WHERE id = ?`, admin.ID); err != nil {
+		t.Fatal(err)
+	}
+	err = svc.DeleteAsAdmin(ctx, admin.ID, res.Image.ID, "127.0.0.1")
+	if err != ErrAdminRequired {
+		t.Fatalf("demoted user DeleteAsAdmin = %v, want ErrAdminRequired", err)
+	}
+
+	// Restore active admin and confirm deletion succeeds with audit entry.
+	if _, err := st.DB().ExecContext(ctx, `UPDATE users SET role = 'admin' WHERE id = ?`, admin.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DeleteAsAdmin(ctx, admin.ID, res.Image.ID, "127.0.0.1"); err != nil {
+		t.Fatalf("active admin DeleteAsAdmin = %v", err)
+	}
+	if objs.Len() != 0 {
+		t.Fatalf("object not deleted by active admin")
+	}
+}

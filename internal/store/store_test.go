@@ -1536,3 +1536,80 @@ func TestConcurrentMultiConnWriteTxNoImmediateBusy(t *testing.T) {
 		t.Fatalf("custom bucket = %+v, err=%v", gotB, err)
 	}
 }
+
+func TestSoftDeleteImageAsAdminWithPurge(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	admin := newUser(t, s, "adm-del@example.com", "admin")
+	owner := newUser(t, s, "own-del@example.com", "user")
+	nonAdmin := newUser(t, s, "nonadm-del@example.com", "user")
+	disabledAdmin := newUser(t, s, "disadm-del@example.com", "admin")
+	if err := s.UpdateUserStatus(ctx, disabledAdmin.ID, "disabled"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.EnsureDefaultStorageBucket(ctx, &model.StorageBucket{
+		Name: "default", Region: "us-east-1", Bucket: "b", Enabled: true, IsDefault: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReserveQuota(ctx, owner.ID, 42); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReserveStorageBucket(ctx, 42); err != nil {
+		t.Fatal(err)
+	}
+	img := &model.Image{
+		ID: "img_adm_del", UserID: owner.ID, BucketID: model.DefaultBucketID,
+		ObjectKey: "i/2026/11/admdel.png", OriginalName: "admdel.png",
+		MIME: "image/png", SizeBytes: 42, Width: 1, Height: 1,
+		SHA256: "adm-del-sha", Visibility: "public", CreatedAt: time.Now().Unix(),
+	}
+	if err := s.InsertImage(ctx, img); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-admin, disabled admin, and missing actor must fail with ErrAdminRequired.
+	for _, actorID := range []string{nonAdmin.ID, disabledAdmin.ID, "usr_missing"} {
+		if _, err := s.SoftDeleteImageAsAdminWithPurge(ctx, actorID, img.ID, "https://img.example.com"); !errors.Is(err, ErrAdminRequired) {
+			t.Fatalf("actor %s: err = %v, want ErrAdminRequired", actorID, err)
+		}
+	}
+	// Missing image for active admin returns ErrNotFound.
+	if _, err := s.SoftDeleteImageAsAdminWithPurge(ctx, admin.ID, "img_missing", "https://img.example.com"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing image err = %v, want ErrNotFound", err)
+	}
+	// Image and usage remain intact after rejected attempts.
+	gotOwner, err := s.UserByID(ctx, owner.ID)
+	if err != nil || gotOwner.UsedBytes != 42 {
+		t.Fatalf("owner after rejected delete = %+v, %v", gotOwner, err)
+	}
+
+	// Active admin succeeds, releases owner & bucket usage, queues CDN & delete.
+	deleted, err := s.SoftDeleteImageAsAdminWithPurge(ctx, admin.ID, img.ID, "https://img.example.com")
+	if err != nil {
+		t.Fatalf("SoftDeleteImageAsAdminWithPurge: %v", err)
+	}
+	if deleted.AlreadyDeleted || deleted.UserID != owner.ID {
+		t.Fatalf("deleted = %+v", deleted)
+	}
+	gotOwner, _ = s.UserByID(ctx, owner.ID)
+	gotBucket, _ := s.StorageBucketByID(ctx, model.DefaultBucketID)
+	if gotOwner.UsedBytes != 0 || gotBucket.UsedBytes != 0 {
+		t.Fatalf("usage not released: owner=%d bucket=%d", gotOwner.UsedBytes, gotBucket.UsedBytes)
+	}
+	purges, err := s.PendingCDNPurges(ctx, 10)
+	if err != nil || len(purges) != 1 || purges[0].URL != "https://img.example.com/"+img.ObjectKey {
+		t.Fatalf("purges = %+v, %v", purges, err)
+	}
+	dels, err := s.PendingDeletes(ctx, 10)
+	if err != nil || len(dels) != 1 || dels[0].ObjectKey != img.ObjectKey {
+		t.Fatalf("pending deletes = %+v, %v", dels, err)
+	}
+
+	// Idempotent replay sets AlreadyDeleted.
+	replay, err := s.SoftDeleteImageAsAdminWithPurge(ctx, admin.ID, img.ID, "https://img.example.com")
+	if err != nil || !replay.AlreadyDeleted {
+		t.Fatalf("replay = %+v, %v", replay, err)
+	}
+}

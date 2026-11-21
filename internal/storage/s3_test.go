@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -245,5 +247,144 @@ func TestMissingBucketIsNotMissingObject(t *testing.T) {
 	}
 	if err := s.Delete(context.Background(), "image.png"); err == nil {
 		t.Fatal("missing bucket acknowledged deletion; retry would be lost")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestNewS3EmptyEndpointIgnoresConfiguredEndpoints(t *testing.T) {
+	cfgFile := filepath.Join(t.TempDir(), "aws_config")
+	if err := os.WriteFile(cfgFile, []byte("[default]\nendpoint_url = https://wrong-config.example\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_CONFIG_FILE", cfgFile)
+	t.Setenv("AWS_ENDPOINT_URL", "https://wrong-env.example")
+	t.Setenv("AWS_ENDPOINT_URL_S3", "https://wrong-s3-env.example")
+
+	var gotHost string
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotHost = r.URL.Host
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    r,
+			}, nil
+		}),
+	}
+	s, err := NewS3(context.Background(), S3Options{
+		Endpoint:        "",
+		Region:          "us-east-1",
+		Bucket:          "my-bucket",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		HTTPClient:      client,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.client.Options().BaseEndpoint != nil {
+		t.Fatalf("BaseEndpoint = %v, want nil", *s.client.Options().BaseEndpoint)
+	}
+	_, _ = s.Head(context.Background(), "test.png")
+	if strings.Contains(gotHost, "wrong") || !strings.Contains(gotHost, "amazonaws.com") {
+		t.Fatalf("request targeted %q, want standard AWS endpoint without inherited override", gotHost)
+	}
+	s.CloseIdleConnections()
+}
+
+func TestS3ChunkedGetUnknownSizeAndNonXML416(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/chunked.png"):
+			w.Header().Set("Content-Type", "image/png")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("chunk"))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			_, _ = w.Write([]byte("-data"))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/empty.png"):
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/range.png"):
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			_, _ = w.Write([]byte("range not satisfiable"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	ctx := context.Background()
+	s, err := NewS3(ctx, S3Options{
+		Endpoint: ts.URL, Region: "us-east-1", Bucket: "b",
+		AccessKeyID: "ak", SecretAccessKey: "sk", ForcePathStyle: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chunked, err := s.Get(ctx, "chunked.png", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(chunked.Body)
+	chunked.Body.Close()
+	if string(body) != "chunk-data" || chunked.Size != -1 {
+		t.Fatalf("chunked Get = size=%d body=%q, want size=-1 body=%q", chunked.Size, body, "chunk-data")
+	}
+
+	empty, err := s.Get(ctx, "empty.png", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty.Body.Close()
+	if empty.Size != 0 {
+		t.Fatalf("empty Get size = %d, want 0", empty.Size)
+	}
+
+	r416, err := s.Get(ctx, "range.png", "bytes=999-1000")
+	if err != nil {
+		t.Fatalf("non-XML 416 returned error: %v", err)
+	}
+	r416.Body.Close()
+	if r416.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("non-XML 416 StatusCode = %d, want 416", r416.StatusCode)
+	}
+
+	// Head without Content-Length also yields Size == -1.
+	noLenS3, err := NewS3(ctx, S3Options{
+		Endpoint: "https://example.test", Region: "us-east-1", Bucket: "b",
+		AccessKeyID: "ak", SecretAccessKey: "sk", ForcePathStyle: true,
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				h := make(http.Header)
+				h.Set("Content-Type", "image/png")
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: -1,
+					Header:        h,
+					Body:          io.NopCloser(strings.NewReader("")),
+					Request:       r,
+				}, nil
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headObj, err := noLenS3.Head(ctx, "head.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	headObj.Body.Close()
+	if headObj.Size != -1 {
+		t.Fatalf("Head without Content-Length size = %d, want -1", headObj.Size)
 	}
 }

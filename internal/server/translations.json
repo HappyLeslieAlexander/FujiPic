@@ -352,6 +352,7 @@
   "端点必须是无路径的 http(s) URL": ["Endpoint must be an HTTP(S) URL without a path", "端點必須是不含路徑的 HTTP(S) URL"],
   "生产环境端点必须使用 https": ["Production endpoints must use HTTPS", "正式環境端點必須使用 HTTPS"],
   "区域不能为空": ["Region is required", "區域不可留空"],
+  "区域格式不合法": ["Invalid region format", "區域格式無效"],
   "桶名称不合法": ["Invalid bucket name", "儲存桶名稱無效"],
   "Access Key ID 和 Secret Access Key 都不能为空": ["Access Key ID and Secret Access Key are both required", "Access Key ID 和 Secret Access Key 均不可留空"],
   "端点缺少主机名": ["Endpoint is missing a hostname", "端點缺少主機名稱"],

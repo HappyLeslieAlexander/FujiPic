@@ -25,11 +25,14 @@ var ErrBusy = fmt.Errorf("%w: busy", ErrUnavailable)
 var (
 	ErrFeature       = fmt.Errorf("%w: unsupported format feature", imagefile.ErrUnsupported)
 	ErrSVGFeature    = fmt.Errorf("%w: unsupported SVG feature", ErrFeature)
-	ErrSVGSize       = fmt.Errorf("%w: SVG exceeds 4 MiB", imagefile.ErrUnsupported)
+	ErrSVGSize       = imagefile.ErrSVGSize
 	ErrSVGComplexity = fmt.Errorf("%w: SVG structure exceeds limit", imagefile.ErrUnsupported)
 )
 
-const MaxPreviewBytes int64 = 16 << 20
+const (
+	MaxPreviewBytes int64 = 16 << 20
+	MaxSVGBytes     int64 = imagefile.MaxSVGBytes
+)
 
 type Client struct {
 	http *http.Client

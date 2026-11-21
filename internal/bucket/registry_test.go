@@ -1,12 +1,18 @@
 package bucket
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
+	"io"
+	"log/slog"
 	"net"
+	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -226,6 +232,8 @@ func TestOCIEndpointRegionValidation(t *testing.T) {
 		invalid      bool
 	}{
 		{"namespace.compat.objectstorage.us-sanjose-1.oraclecloud.com", "af-johannesburg-1", true},
+		{"namespace.compat.objectstorage.us-sanjose-1.oraclecloud.com.", "af-johannesburg-1", true},
+		{"namespace.compat.objectstorage.us-sanjose-1.oraclecloud.com.", "us-sanjose-1", false},
 		{"namespace.compat.objectstorage.af-johannesburg-1.oraclecloud.com", "af-johannesburg-1", false},
 		{"namespace.compat.objectstorage.af-johannesburg-1.oci.customer-oci.com", "us-sanjose-1", true},
 		{"s3.example.test", "custom-region", false},
@@ -482,16 +490,20 @@ func TestAddValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	tests := map[string]AddInput{
-		"empty name":       {Region: "us-east-1", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"},
-		"reserved name":    {Name: DefaultName, Region: "us-east-1", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"},
-		"missing region":   {Name: "n", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"},
-		"invalid bucket":   {Name: "n", Region: "us-east-1", Bucket: "bad bucket!", AccessKeyID: "k", SecretAccessKey: "s"},
-		"missing key":      {Name: "n", Region: "us-east-1", Bucket: "b", SecretAccessKey: "s"},
-		"missing secret":   {Name: "n", Region: "us-east-1", Bucket: "b", AccessKeyID: "k"},
-		"negative size":    {Name: "n", Region: "us-east-1", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s", MaxBytes: -1},
-		"negative prio":    {Name: "n", Region: "us-east-1", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s", Priority: -1},
-		"duplicate name":   {Name: "existing", Region: "us-east-1", Bucket: "other", AccessKeyID: "k", SecretAccessKey: "s"},
-		"invalid endpoint": {Name: "n", Endpoint: "https://example.com/path", Region: "us-east-1", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"},
+		"empty name":           {Region: "us-east-1", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"},
+		"reserved name":        {Name: DefaultName, Region: "us-east-1", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"},
+		"missing region":       {Name: "n", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"},
+		"invalid bucket":       {Name: "n", Region: "us-east-1", Bucket: "bad bucket!", AccessKeyID: "k", SecretAccessKey: "s"},
+		"missing key":          {Name: "n", Region: "us-east-1", Bucket: "b", SecretAccessKey: "s"},
+		"missing secret":       {Name: "n", Region: "us-east-1", Bucket: "b", AccessKeyID: "k"},
+		"negative size":        {Name: "n", Region: "us-east-1", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s", MaxBytes: -1},
+		"negative prio":        {Name: "n", Region: "us-east-1", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s", Priority: -1},
+		"duplicate name":       {Name: "existing", Region: "us-east-1", Bucket: "other", AccessKeyID: "k", SecretAccessKey: "s"},
+		"invalid endpoint":     {Name: "n", Endpoint: "https://example.com/path", Region: "us-east-1", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"},
+		"force query endpoint": {Name: "n", Endpoint: "https://example.com?", Region: "us-east-1", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"},
+		"invalid region slash": {Name: "n", Region: "us-east-1/foo", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"},
+		"invalid region space": {Name: "n", Region: "us east", Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"},
+		"region too long":      {Name: "n", Region: strings.Repeat("a", 65), Bucket: "b", AccessKeyID: "k", SecretAccessKey: "s"},
 	}
 	for name, in := range tests {
 		if _, err := reg.Add(ctx, in); !errors.Is(err, ErrInvalid) {
@@ -544,5 +556,240 @@ func TestIsPublicIP(t *testing.T) {
 		if !isPublicIP(net.ParseIP(raw)) {
 			t.Fatalf("%s classified as private", raw)
 		}
+	}
+}
+
+type closeTrackingStore struct {
+	*storage.Memory
+	closed atomic.Int64
+	putErr error
+}
+
+func (c *closeTrackingStore) CloseIdleConnections() {
+	c.closed.Add(1)
+}
+
+func (c *closeTrackingStore) Put(ctx context.Context, key string, body io.Reader, size int64, contentType string) error {
+	if c.putErr != nil {
+		return c.putErr
+	}
+	return c.Memory.Put(ctx, key, body, size, contentType)
+}
+
+func TestResolveDeleteRaceDoesNotResurrectCache(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	reg, _, _ := newTestRegistry(t, st, testKey())
+	b, err := reg.Add(ctx, AddInput{
+		Name: "race-bucket", Region: "us-east-1", Bucket: "race-bucket",
+		AccessKeyID: "ak", SecretAccessKey: "sk",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var built []*closeTrackingStore
+	var mu sync.Mutex
+	fresh, err := NewRegistry(st, storage.NewMemory(), testKey(), func(_ context.Context, _ model.StorageBucket, _ string) (storage.Store, error) {
+		close(entered)
+		<-release
+		cs := &closeTrackingStore{Memory: storage.NewMemory()}
+		mu.Lock()
+		built = append(built, cs)
+		mu.Unlock()
+		return cs, nil
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var resolveErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, resolveErr = fresh.Resolve(ctx, b.ID)
+	}()
+
+	<-entered
+	if err := fresh.Delete(ctx, b.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	close(release)
+	wg.Wait()
+
+	if !errors.Is(resolveErr, ErrNotFound) {
+		t.Fatalf("in-flight Resolve during Delete = %v, want ErrNotFound", resolveErr)
+	}
+	if _, err := fresh.Resolve(ctx, b.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("subsequent Resolve = %v, want ErrNotFound (cache resurrected!)", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(built) != 1 || built[0].closed.Load() != 1 {
+		t.Fatalf("discarded store CloseIdleConnections calls = %v, want 1", built)
+	}
+}
+
+func TestConcurrentStoreForClosesDiscardedClient(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	reg, _, _ := newTestRegistry(t, st, testKey())
+	b, err := reg.Add(ctx, AddInput{
+		Name: "concurrent-bucket", Region: "us-east-1", Bucket: "concurrent-bucket",
+		AccessKeyID: "ak", SecretAccessKey: "sk",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ready := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var built []*closeTrackingStore
+	var mu sync.Mutex
+	fresh, err := NewRegistry(st, storage.NewMemory(), testKey(), func(_ context.Context, _ model.StorageBucket, _ string) (storage.Store, error) {
+		cs := &closeTrackingStore{Memory: storage.NewMemory()}
+		mu.Lock()
+		built = append(built, cs)
+		mu.Unlock()
+		ready <- struct{}{}
+		<-release
+		return cs, nil
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	results := make([]storage.Store, 2)
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx], errs[idx] = fresh.Resolve(ctx, b.ID)
+		}(i)
+	}
+	<-ready
+	<-ready
+	close(release)
+	wg.Wait()
+
+	for i := 0; i < 2; i++ {
+		if errs[i] != nil {
+			t.Fatalf("Resolve[%d] err = %v", i, errs[i])
+		}
+	}
+	if results[0] != results[1] {
+		t.Fatal("concurrent Resolve returned different Store instances")
+	}
+	mu.Lock()
+	var totalClosed int64
+	for _, cs := range built {
+		totalClosed += cs.closed.Load()
+	}
+	mu.Unlock()
+	if len(built) != 2 || totalClosed != 1 {
+		t.Fatalf("built=%d totalClosed=%d, want built=2 totalClosed=1", len(built), totalClosed)
+	}
+
+	if err := fresh.Delete(ctx, b.ID); err != nil {
+		t.Fatalf("Delete cached bucket: %v", err)
+	}
+	if results[0].(*closeTrackingStore).closed.Load() != 1 {
+		t.Fatal("Delete did not close idle connections on evicted cached client")
+	}
+}
+
+func TestPublicHTTPClientDoesNotFollowRedirects(t *testing.T) {
+	client := PublicHTTPClient()
+	if client.CheckRedirect == nil {
+		t.Fatal("PublicHTTPClient CheckRedirect is nil")
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
+	if err := client.CheckRedirect(req, []*http.Request{req}); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect = %v, want http.ErrUseLastResponse", err)
+	}
+}
+
+func TestAddSanitizesErrorsAndClearsCiphertext(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+
+	// 1. Successful Add clears SecretCiphertext on returned model while persisting in DB.
+	reg, _, _ := newTestRegistry(t, st, testKey())
+	added, err := reg.Add(ctx, AddInput{
+		Name: "clean-return", Region: "us-east-1", Bucket: "clean-return",
+		AccessKeyID: "ak", SecretAccessKey: "top-secret-key",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added.SecretCiphertext != "" {
+		t.Fatalf("Add returned non-empty SecretCiphertext: %q", added.SecretCiphertext)
+	}
+	row, err := st.StorageBucketByID(ctx, added.ID)
+	if err != nil || row.SecretCiphertext == "" {
+		t.Fatalf("DB row missing ciphertext: %+v, %v", row, err)
+	}
+
+	// 2. Failing factory logs detail server-side without leaking it or secret in ErrInvalid.
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	failFactoryReg, err := NewRegistry(st, storage.NewMemory(), testKey(), func(_ context.Context, _ model.StorageBucket, _ string) (storage.Store, error) {
+		return nil, errors.New("secret-factory-internal-detail")
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failFactoryReg.SetLogger(logger)
+	_, err = failFactoryReg.Add(ctx, AddInput{
+		Name: "fail-factory", Region: "us-east-1", Bucket: "fail-factory",
+		AccessKeyID: "ak", SecretAccessKey: "super-secret-value-1",
+	})
+	if !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), "secret-factory-internal-detail") {
+		t.Fatalf("factory err = %v, want sanitized ErrInvalid", err)
+	}
+	if !strings.Contains(logBuf.String(), "secret-factory-internal-detail") || strings.Contains(logBuf.String(), "super-secret-value-1") {
+		t.Fatalf("factory log unexpected: %s", logBuf.String())
+	}
+
+	// 3. Failing probe closes idle connections, logs detail, and returns sanitized ErrInvalid.
+	logBuf.Reset()
+	probeStore := &closeTrackingStore{
+		Memory: storage.NewMemory(),
+		putErr: errors.New("secret-probe-internal-detail"),
+	}
+	failProbeReg, err := NewRegistry(st, storage.NewMemory(), testKey(), func(_ context.Context, _ model.StorageBucket, _ string) (storage.Store, error) {
+		return probeStore, nil
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failProbeReg.SetLogger(logger)
+	_, err = failProbeReg.Add(ctx, AddInput{
+		Name: "fail-probe", Region: "us-east-1", Bucket: "fail-probe",
+		AccessKeyID: "ak", SecretAccessKey: "super-secret-value-2",
+	})
+	if !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), "secret-probe-internal-detail") {
+		t.Fatalf("probe err = %v, want sanitized ErrInvalid", err)
+	}
+	if probeStore.closed.Load() != 1 {
+		t.Fatalf("probeStore.closed = %d, want 1", probeStore.closed.Load())
+	}
+	if !strings.Contains(logBuf.String(), "secret-probe-internal-detail") || strings.Contains(logBuf.String(), "super-secret-value-2") {
+		t.Fatalf("probe log unexpected: %s", logBuf.String())
+	}
+
+	// 4. DNS lookup failure in checkPublicHost does not leak raw error details.
+	logBuf.Reset()
+	err = failProbeReg.checkPublicHost(ctx, "nonexistent-host.invalid")
+	if !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), "nonexistent-host.invalid") || strings.Contains(err.Error(), "lookup") {
+		t.Fatalf("checkPublicHost err = %v, want sanitized ErrInvalid", err)
+	}
+	if !strings.Contains(logBuf.String(), "resolve bucket endpoint host failed") {
+		t.Fatalf("checkPublicHost log missing diagnostic: %s", logBuf.String())
 	}
 }

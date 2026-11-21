@@ -1,8 +1,10 @@
 package imagefile
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -57,5 +59,55 @@ func TestExtendedValidationAndCleanup(t *testing.T) {
 	}
 	if _, err := ProcessExtended(ctx, strings.NewReader("bytes"), t.TempDir(), "svg", 10, 1000, 1000, nil); !errors.Is(err, ErrUnsupported) {
 		t.Fatal("unverified input accepted")
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func TestExtendedSVGPreCheckRejectsOver4MiBBeforeInspect(t *testing.T) {
+	ctx := context.Background()
+
+	// Over 4 MiB with maxBytes = 10 MiB must return ErrSVGSize without calling inspector.
+	over := make([]byte, MaxSVGBytes+1024)
+	copy(over, "<svg xmlns=\"http://www.w3.org/2000/svg\">")
+	cr := &countingReader{r: bytes.NewReader(over)}
+	dir := t.TempDir()
+	_, err := ProcessExtended(ctx, cr, dir, "svg", 10<<20, 50_000_000, 12000, inspectorFunc(func(context.Context, string, string, int64, int) (Metadata, error) {
+		t.Fatal("inspector must not be called for >4 MiB SVG")
+		return Metadata{}, nil
+	}))
+	if !errors.Is(err, ErrSVGSize) {
+		t.Fatalf("err = %v, want ErrSVGSize", err)
+	}
+	if cr.n > MaxSVGBytes+1 {
+		t.Fatalf("read %d bytes, expected stop at MaxSVGBytes+1 (%d)", cr.n, MaxSVGBytes+1)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("temp file leaked: %v", entries)
+	}
+
+	// Exactly 4 MiB must succeed and invoke inspector.
+	exact := make([]byte, MaxSVGBytes)
+	copy(exact, "<svg xmlns=\"http://www.w3.org/2000/svg\">")
+	called := false
+	info, err := ProcessExtended(ctx, bytes.NewReader(exact), t.TempDir(), "svg", 10<<20, 50_000_000, 12000, inspectorFunc(func(_ context.Context, _, format string, _ int64, _ int) (Metadata, error) {
+		called = true
+		return Metadata{Format: format, Width: 10, Height: 10}, nil
+	}))
+	if err != nil {
+		t.Fatalf("exact 4 MiB SVG err = %v", err)
+	}
+	info.Cleanup()
+	if !called || info.Size != MaxSVGBytes {
+		t.Fatalf("called=%v size=%d", called, info.Size)
 	}
 }

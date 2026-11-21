@@ -689,6 +689,46 @@ func (s *Store) SoftDeleteImageWithPurge(ctx context.Context, userID, imageID st
 	return s.softDeleteImage(ctx, userID, imageID, publicBases...)
 }
 
+// SoftDeleteImageAsAdminWithPurge verifies inside the transaction that actorID
+// is an active administrator, then soft-deletes the image and queues CDN/object
+// cleanup atomically.
+func (s *Store) SoftDeleteImageAsAdminWithPurge(ctx context.Context, actorID, imageID string, publicBases ...string) (*model.Image, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	// Acquire SQLite's write lock and verify active admin status atomically.
+	res, err := tx.ExecContext(ctx,
+		`UPDATE users SET updated_at = updated_at WHERE id = ? AND role = 'admin' AND status = 'active'`, actorID)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n != 1 {
+		return nil, ErrAdminRequired
+	}
+	var ownerID string
+	err = tx.QueryRowContext(ctx, `SELECT user_id FROM images WHERE id = ?`, imageID).Scan(&ownerID)
+	if isNoRows(err) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	img, err := softDeleteImageTx(ctx, tx, ownerID, imageID, publicBases...)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
 func (s *Store) softDeleteImage(ctx context.Context, userID, imageID string, publicBases ...string) (*model.Image, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

@@ -6,12 +6,15 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"fujipic/internal/cdn"
 	"fujipic/internal/config"
 	"fujipic/internal/db"
 	"fujipic/internal/store"
@@ -307,5 +310,51 @@ func TestBootstrapAdminRequiresStrongPasswordForFirstUser(t *testing.T) {
 	cfg.BootstrapAdminPassword = "short"
 	if err := bootstrapAdmin(context.Background(), cfg, st, logger); err != nil {
 		t.Fatalf("short password broke startup after bootstrap: %v", err)
+	}
+}
+
+func TestNewPurgerInjectsNonRedirectingClient(t *testing.T) {
+	targetHits := 0
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer redir.Close()
+
+	cfPurger := newPurger(&config.Config{
+		CDNPurgeProvider: "cloudflare",
+		CDNZoneID:        "zone123",
+		CDNPurgeToken:    "tok",
+	})
+	cf, ok := cfPurger.(*cdn.Cloudflare)
+	if !ok || cf.Client == nil || cf.Client.Timeout != 15*time.Second || cf.Client.CheckRedirect == nil {
+		t.Fatalf("unexpected cloudflare purger client: %#v", cfPurger)
+	}
+	req, _ := http.NewRequest(http.MethodPost, redir.URL, nil)
+	resp, err := cf.Client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound || targetHits != 0 {
+		t.Fatalf("cloudflare client followed redirect: status=%d targetHits=%d", resp.StatusCode, targetHits)
+	}
+
+	genPurger := newPurger(&config.Config{
+		CDNPurgeProvider: "generic",
+		CDNPurgeEndpoint: redir.URL,
+		CDNPurgeToken:    "tok",
+	})
+	gen, ok := genPurger.(*cdn.Generic)
+	if !ok || gen.Client == nil || gen.Client.Timeout != 15*time.Second || gen.Client.CheckRedirect == nil {
+		t.Fatalf("unexpected generic purger client: %#v", genPurger)
+	}
+	if err := gen.Purge(context.Background(), "https://img.example.com/a.png"); err == nil || targetHits != 0 {
+		t.Fatalf("generic purger followed redirect or succeeded: err=%v targetHits=%d", err, targetHits)
 	}
 }

@@ -45,6 +45,13 @@ var allowed = map[string]string{
 	"image/webp": ".webp",
 }
 
+var expectedFormat = map[string]string{
+	"image/jpeg": "jpeg",
+	"image/png":  "png",
+	"image/gif":  "gif",
+	"image/webp": "webp",
+}
+
 // Process streams r into a temp file, enforces the size limit, sniffs the
 // real type, and decodes only the image header for dimensions.
 func Process(r io.Reader, tmpDir string, maxBytes, maxPixels int64, maxDimension int) (*Info, error) {
@@ -111,17 +118,21 @@ func Process(r io.Reader, tmpDir string, maxBytes, maxPixels int64, maxDimension
 		cleanup()
 		return nil, err
 	}
-	cfg, _, err := image.DecodeConfig(f)
+	cfg, format, err := image.DecodeConfig(f)
 	if err != nil {
 		cleanup()
 		return nil, fmt.Errorf("%w: decode config: %v", ErrUnsupported, err)
+	}
+	if format != expectedFormat[mimeType] {
+		cleanup()
+		return nil, ErrUnsupported
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 {
 		cleanup()
 		return nil, ErrUnsupported
 	}
 	if cfg.Width > maxDimension || cfg.Height > maxDimension ||
-		int64(cfg.Width)*int64(cfg.Height) > maxPixels {
+		int64(cfg.Width) > maxPixels/int64(cfg.Height) {
 		cleanup()
 		return nil, ErrDimensions
 	}

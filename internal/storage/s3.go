@@ -38,6 +38,8 @@ func NewS3(ctx context.Context, opts S3Options) (*S3, error) {
 		awsconfig.WithRegion(opts.Region),
 		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
 			opts.AccessKeyID, opts.SecretAccessKey, "")),
+		awsconfig.WithSharedConfigFiles([]string{}),
+		awsconfig.WithSharedCredentialsFiles([]string{}),
 	}
 	if opts.HTTPClient != nil {
 		loadOpts = append(loadOpts, awsconfig.WithHTTPClient(opts.HTTPClient))
@@ -51,10 +53,23 @@ func NewS3(ctx context.Context, opts S3Options) (*S3, error) {
 	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
 		if opts.Endpoint != "" {
 			o.BaseEndpoint = aws.String(opts.Endpoint)
+		} else {
+			o.BaseEndpoint = nil
 		}
 		o.UsePathStyle = opts.ForcePathStyle
 	})
 	return &S3{client: client, bucket: opts.Bucket}, nil
+}
+
+// CloseIdleConnections closes idle HTTP connections when the S3 client uses a
+// caller-provided *http.Client (such as bucket.PublicHTTPClient()).
+func (s *S3) CloseIdleConnections() {
+	if s == nil || s.client == nil {
+		return
+	}
+	if c, ok := s.client.Options().HTTPClient.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
 }
 
 func (s *S3) Put(ctx context.Context, key string, body io.Reader, size int64, contentType string) error {
@@ -102,6 +117,8 @@ func (s *S3) Get(ctx context.Context, key, rangeHeader string) (*Object, error) 
 	}
 	if out.ContentLength != nil {
 		obj.Size = *out.ContentLength
+	} else {
+		obj.Size = -1
 	}
 	if out.LastModified != nil {
 		obj.LastModified = *out.LastModified
@@ -131,6 +148,8 @@ func (s *S3) Head(ctx context.Context, key string) (*Object, error) {
 	}
 	if out.ContentLength != nil {
 		obj.Size = *out.ContentLength
+	} else {
+		obj.Size = -1
 	}
 	if out.LastModified != nil {
 		obj.LastModified = *out.LastModified
@@ -161,10 +180,11 @@ func (s *S3) Health(ctx context.Context) error {
 
 func isInvalidRange(err error) bool {
 	var apiErr smithy.APIError
-	if errors.As(err, &apiErr) {
-		return apiErr.ErrorCode() == "InvalidRange"
+	if errors.As(err, &apiErr) && apiErr.ErrorCode() == "InvalidRange" {
+		return true
 	}
-	return false
+	var respErr interface{ HTTPStatusCode() int }
+	return errors.As(err, &respErr) && respErr.HTTPStatusCode() == http.StatusRequestedRangeNotSatisfiable
 }
 
 func isNotFound(err error) bool {

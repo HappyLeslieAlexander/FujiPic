@@ -1,13 +1,18 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"strings"
 	"testing"
 
+	"fujipic/internal/config"
 	"fujipic/internal/imagefile"
+	"fujipic/internal/media"
 )
 
 type testInspector struct{}
@@ -85,5 +90,59 @@ func TestExtendedOriginalAndPreviewDelivery(t *testing.T) {
 		if resp.StatusCode != 404 {
 			t.Fatal("deleted preview visible")
 		}
+	}
+}
+
+type failIfCalledInspector struct{ t *testing.T }
+
+func (f failIfCalledInspector) Inspect(_ context.Context, _, _ string, _ int64, _ int) (imagefile.Metadata, error) {
+	f.t.Fatal("inspector must not be called for >4 MiB SVG")
+	return imagefile.Metadata{}, nil
+}
+
+func TestUploadSVGOver4MiBRejectedBeforeInspector(t *testing.T) {
+	env := newTestEnv(t, func(cfg *config.Config) {
+		cfg.MaxUploadBytes = 10 << 20
+	})
+	_, client := adminSession(t, env)
+	env.uploads.Inspector = failIfCalledInspector{t: t}
+
+	payload := bytes.Repeat([]byte(" "), int(media.MaxSVGBytes)+1)
+	copy(payload, `<svg xmlns="http://www.w3.org/2000/svg">`)
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	part, err := mw.CreateFormFile("file", "huge.svg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/upload", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("X-CSRF-Token", env.csrf(t, client))
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d body=%s, want 413", resp.StatusCode, body)
+	}
+	var errResp struct {
+		Error struct {
+			Code    string         `json:"code"`
+			Details map[string]int `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &errResp); err != nil {
+		t.Fatalf("unmarshal error body %q: %v", body, err)
+	}
+	if errResp.Error.Code != "svg_too_large" || int64(errResp.Error.Details["max_bytes"]) != media.MaxSVGBytes {
+		t.Fatalf("error payload = %+v, want svg_too_large with max_bytes=%d", errResp, media.MaxSVGBytes)
 	}
 }

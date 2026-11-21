@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -44,13 +45,15 @@ const (
 )
 
 var bucketNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{1,254}$`)
+var regionPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 // Only recognize the documented OCI path-style hosts. Other S3-compatible
 // endpoint formats remain supported without provider-specific assumptions.
 var ociEndpointPattern = regexp.MustCompile(`^[a-z0-9-]+\.compat\.objectstorage\.([a-z0-9-]+)\.(?:oraclecloud\.com|oci\.customer-oci\.com)$`)
 
 func validateOCIRegion(host, region string) error {
-	if match := ociEndpointPattern.FindStringSubmatch(strings.ToLower(host)); match != nil && match[1] != region {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if match := ociEndpointPattern.FindStringSubmatch(host); match != nil && match[1] != region {
 		return fmt.Errorf("%w: OCI 端点区域为 %s，但填写的区域为 %s；请使用目标桶所在区域的端点和区域", ErrInvalid, match[1], region)
 	}
 	return nil
@@ -89,8 +92,11 @@ type Registry struct {
 	factory      Factory
 	requireHTTPS bool
 
-	mu    sync.Mutex
-	cache map[string]storage.Store
+	mu         sync.Mutex
+	log        *slog.Logger
+	cache      map[string]storage.Store
+	cacheGen   uint64
+	deletedGen map[string]uint64
 }
 
 // NewRegistry builds a registry. An empty encryption key disables adding
@@ -113,7 +119,31 @@ func NewRegistry(st *store.Store, defaultStore storage.Store, encodedKey string,
 		factory:      factory,
 		requireHTTPS: requireHTTPS,
 		cache:        make(map[string]storage.Store),
+		deletedGen:   make(map[string]uint64),
 	}, nil
+}
+
+// SetLogger configures the logger used for sanitized operational diagnostics.
+func (r *Registry) SetLogger(log *slog.Logger) {
+	r.mu.Lock()
+	r.log = log
+	r.mu.Unlock()
+}
+
+func (r *Registry) logger() *slog.Logger {
+	r.mu.Lock()
+	log := r.log
+	r.mu.Unlock()
+	if log != nil {
+		return log
+	}
+	return slog.Default()
+}
+
+func closeIdleConnections(objects storage.Store) {
+	if c, ok := objects.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
 }
 
 // Enabled reports whether an administrator can add custom buckets.
@@ -157,6 +187,7 @@ func (r *Registry) Resolve(ctx context.Context, bucketID string) (storage.Store,
 	}
 	r.mu.Lock()
 	cached, ok := r.cache[bucketID]
+	gen := r.cacheGen
 	r.mu.Unlock()
 	if ok {
 		return cached, nil
@@ -168,12 +199,15 @@ func (r *Registry) Resolve(ctx context.Context, bucketID string) (storage.Store,
 	if err != nil {
 		return nil, err
 	}
-	return r.storeFor(ctx, b)
+	return r.storeForWithGen(ctx, b, gen)
 }
 
 // SelectForUpload atomically reserves size bytes in the first enabled bucket
 // with free capacity. The caller must call Release if the upload fails.
 func (r *Registry) SelectForUpload(ctx context.Context, size int64) (storage.Store, *model.StorageBucket, error) {
+	r.mu.Lock()
+	gen := r.cacheGen
+	r.mu.Unlock()
 	b, err := r.store.ReserveStorageBucket(ctx, size)
 	if err != nil {
 		if errors.Is(err, store.ErrBucketCapacity) {
@@ -184,7 +218,7 @@ func (r *Registry) SelectForUpload(ctx context.Context, size int64) (storage.Sto
 	if b.IsDefault || b.ID == model.DefaultBucketID {
 		return r.defaultStore, b, nil
 	}
-	objects, err := r.storeFor(ctx, b)
+	objects, err := r.storeForWithGen(ctx, b, gen)
 	if err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		_ = r.store.ReleaseStorageBucket(cleanupCtx, b.ID, size)
@@ -229,22 +263,35 @@ func (r *Registry) Add(ctx context.Context, in AddInput) (*model.StorageBucket, 
 	}
 	objects, err := r.factory(ctx, *b, normalized.SecretAccessKey)
 	if err != nil {
-		return nil, fmt.Errorf("%w: 无法创建存储客户端: %v", ErrInvalid, err)
+		r.logger().Warn("create bucket storage client failed", "bucket_id", b.ID, "endpoint", normalized.Endpoint, "region", normalized.Region, "bucket", normalized.Bucket, "err", err)
+		return nil, fmt.Errorf("%w: 无法创建存储客户端", ErrInvalid)
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := probe(probeCtx, objects); err != nil {
-		return nil, fmt.Errorf("%w: 无法读写存储桶，请检查端点、区域和凭据: %v", ErrInvalid, err)
+		closeIdleConnections(objects)
+		r.logger().Warn("bucket probe failed", "bucket_id", b.ID, "endpoint", normalized.Endpoint, "region", normalized.Region, "bucket", normalized.Bucket, "err", err)
+		return nil, fmt.Errorf("%w: 无法读写存储桶，请检查端点、区域和凭据", ErrInvalid)
 	}
+	r.mu.Lock()
+	gen := r.cacheGen
+	r.mu.Unlock()
 	if err := r.store.CreateStorageBucket(ctx, b); err != nil {
+		closeIdleConnections(objects)
 		if errors.Is(err, store.ErrConflict) {
 			return nil, fmt.Errorf("%w: 名称已存在", ErrInvalid)
 		}
 		return nil, err
 	}
 	r.mu.Lock()
-	r.cache[b.ID] = objects
-	r.mu.Unlock()
+	if r.deletedGen[b.ID] > gen {
+		r.mu.Unlock()
+		closeIdleConnections(objects)
+	} else {
+		r.cache[b.ID] = objects
+		r.mu.Unlock()
+	}
+	b.SecretCiphertext = ""
 	return b, nil
 }
 
@@ -316,12 +363,16 @@ func (r *Registry) Delete(ctx context.Context, bucketID string) error {
 		return err
 	}
 	r.mu.Lock()
+	r.cacheGen++
+	r.deletedGen[bucketID] = r.cacheGen
+	cached := r.cache[bucketID]
 	delete(r.cache, bucketID)
 	r.mu.Unlock()
+	closeIdleConnections(cached)
 	return nil
 }
 
-func (r *Registry) storeFor(ctx context.Context, b *model.StorageBucket) (storage.Store, error) {
+func (r *Registry) storeForWithGen(ctx context.Context, b *model.StorageBucket, gen uint64) (storage.Store, error) {
 	if b.IsDefault || b.ID == model.DefaultBucketID {
 		return r.defaultStore, nil
 	}
@@ -332,6 +383,10 @@ func (r *Registry) storeFor(ctx context.Context, b *model.StorageBucket) (storag
 	if cached, ok := r.cache[b.ID]; ok {
 		r.mu.Unlock()
 		return cached, nil
+	}
+	if r.deletedGen[b.ID] > gen {
+		r.mu.Unlock()
+		return nil, ErrNotFound
 	}
 	r.mu.Unlock()
 
@@ -344,8 +399,14 @@ func (r *Registry) storeFor(ctx context.Context, b *model.StorageBucket) (storag
 		return nil, fmt.Errorf("create storage client for bucket %s: %w", b.ID, err)
 	}
 	r.mu.Lock()
+	if r.deletedGen[b.ID] > gen {
+		r.mu.Unlock()
+		closeIdleConnections(objects)
+		return nil, ErrNotFound
+	}
 	if cached, ok := r.cache[b.ID]; ok {
 		r.mu.Unlock()
+		closeIdleConnections(objects)
 		return cached, nil
 	}
 	r.cache[b.ID] = objects
@@ -363,9 +424,15 @@ func (r *Registry) validate(ctx context.Context, in AddInput) (AddInput, error) 
 	}
 	in.Endpoint = strings.TrimRight(strings.TrimSpace(in.Endpoint), "/")
 	in.Region = strings.TrimSpace(in.Region)
+	if in.Region == "" {
+		return in, fmt.Errorf("%w: 区域不能为空", ErrInvalid)
+	}
+	if !regionPattern.MatchString(in.Region) {
+		return in, fmt.Errorf("%w: 区域格式不合法", ErrInvalid)
+	}
 	if in.Endpoint != "" {
 		u, err := url.Parse(in.Endpoint)
-		if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
+		if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
 			(u.Path != "" && u.Path != "/") {
 			return in, fmt.Errorf("%w: 端点必须是无路径的 http(s) URL", ErrInvalid)
 		}
@@ -380,10 +447,6 @@ func (r *Registry) validate(ctx context.Context, in AddInput) (AddInput, error) 
 		if err := r.checkPublicHost(ctx, u.Hostname()); err != nil {
 			return in, err
 		}
-	}
-	in.Region = strings.TrimSpace(in.Region)
-	if in.Region == "" {
-		return in, fmt.Errorf("%w: 区域不能为空", ErrInvalid)
 	}
 	in.Bucket = strings.TrimSpace(in.Bucket)
 	if !bucketNamePattern.MatchString(in.Bucket) {
@@ -411,7 +474,8 @@ func (r *Registry) checkPublicHost(ctx context.Context, host string) error {
 	defer cancel()
 	ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
 	if err != nil {
-		return fmt.Errorf("%w: 无法解析端点主机: %v", ErrInvalid, err)
+		r.logger().Warn("resolve bucket endpoint host failed", "host", host, "err", err)
+		return fmt.Errorf("%w: 无法解析端点主机", ErrInvalid)
 	}
 	if len(ips) == 0 {
 		return fmt.Errorf("%w: 端点主机没有地址", ErrInvalid)
@@ -488,7 +552,13 @@ func PublicHTTPClient() *http.Client {
 		MaxIdleConns:          10,
 		ForceAttemptHTTP2:     true,
 	}
-	return &http.Client{Transport: transport, Timeout: 5 * time.Minute}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   5 * time.Minute,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 var reservedIPv6Prefixes = []netip.Prefix{

@@ -4,11 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 )
+
+const MaxSVGBytes int64 = 4 << 20
+
+var ErrSVGSize = fmt.Errorf("%w: SVG exceeds 4 MiB", ErrUnsupported)
 
 // Inspector runs complex parsers outside the web process. The filename is only
 // a routing hint: the isolated decoder must verify the actual format.
@@ -67,14 +72,23 @@ func ProcessExtended(ctx context.Context, r io.Reader, tmpDir, format string, ma
 			os.Remove(f.Name())
 		}
 	}()
+	limit := maxBytes
+	if limit < 0 {
+		limit = 0
+	}
+	oversizeErr := ErrTooLarge
+	if format == "svg" && limit > MaxSVGBytes {
+		limit = MaxSVGBytes
+		oversizeErr = ErrSVGSize
+	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, maxBytes))
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, limit))
 	if err != nil {
 		return nil, err
 	}
 	var extra [1]byte
 	if count, err := io.ReadFull(r, extra[:]); count > 0 {
-		return nil, ErrTooLarge
+		return nil, oversizeErr
 	} else if err != nil && err != io.EOF {
 		return nil, err
 	}

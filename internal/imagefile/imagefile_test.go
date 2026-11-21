@@ -2,12 +2,15 @@ package imagefile
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"math"
 	"os"
 	"runtime"
@@ -185,5 +188,66 @@ func TestBaseName(t *testing.T) {
 	}
 	if got := BaseName(string(long)); len(got) != 200 {
 		t.Fatalf("BaseName long len = %d", len(got))
+	}
+}
+
+func TestProcessWebP(t *testing.T) {
+	// Minimal 1x1 lossless VP8L WebP header (RIFF size 18, VP8L size 6).
+	webp := []byte{
+		'R', 'I', 'F', 'F', 0x12, 0x00, 0x00, 0x00,
+		'W', 'E', 'B', 'P',
+		'V', 'P', '8', 'L', 0x06, 0x00, 0x00, 0x00,
+		0x2f, 0x00, 0x00, 0x00, 0x00, 0x00,
+	}
+	info, err := Process(bytes.NewReader(webp), t.TempDir(), 1<<20, 50_000_000, 12000)
+	if err != nil {
+		t.Fatalf("Process WebP: %v", err)
+	}
+	defer info.Cleanup()
+	if info.MIME != "image/webp" || info.Ext != ".webp" || info.Width != 1 || info.Height != 1 {
+		t.Fatalf("webp info = %+v", info)
+	}
+}
+
+func TestProcessRejectsFormatMismatch(t *testing.T) {
+	// Register a test-only format with a distinct magic prefix that sniffs as
+	// image/webp ("RIFF....WEBP") but decodes under a mismatched format name.
+	image.RegisterFormat(
+		"test-riff-mismatch",
+		"RIFF????WEBPFAKE",
+		func(r io.Reader) (image.Image, error) { return image.NewRGBA(image.Rect(0, 0, 1, 1)), nil },
+		func(r io.Reader) (image.Config, error) { return image.Config{Width: 1, Height: 1}, nil },
+	)
+	dir := t.TempDir()
+	data := []byte("RIFF\x00\x00\x00\x00WEBPFAKEpayload")
+	if _, err := Process(bytes.NewReader(data), dir, 1<<20, 50_000_000, 12000); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("format mismatch err = %v, want ErrUnsupported", err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("temp file leaked: %v", entries)
+	}
+}
+
+func TestProcessHighDimensionOverflowSafePixelLimit(t *testing.T) {
+	// Craft a valid PNG signature + IHDR chunk with 100000 x 100000 dimensions
+	// (1e10 pixels) and test with maxDimension = math.MaxInt, maxPixels = 50_000_000.
+	var buf bytes.Buffer
+	buf.WriteString("\x89PNG\r\n\x1a\n")
+	var ihdr [17]byte
+	copy(ihdr[0:4], "IHDR")
+	binary.BigEndian.PutUint32(ihdr[4:8], 100_000)
+	binary.BigEndian.PutUint32(ihdr[8:12], 100_000)
+	ihdr[12] = 8 // bit depth
+	ihdr[13] = 2 // RGB
+	binary.Write(&buf, binary.BigEndian, uint32(13))
+	buf.Write(ihdr[:])
+	binary.Write(&buf, binary.BigEndian, crc32.ChecksumIEEE(ihdr[:]))
+
+	dir := t.TempDir()
+	if _, err := Process(bytes.NewReader(buf.Bytes()), dir, 1<<20, 50_000_000, math.MaxInt); !errors.Is(err, ErrDimensions) {
+		t.Fatalf("high-dimension pixel check err = %v, want ErrDimensions", err)
+	}
+	if _, err := Process(bytes.NewReader(encodePNG(t, 2, 2)), dir, 1<<20, 0, 12000); !errors.Is(err, ErrDimensions) {
+		t.Fatalf("zero maxPixels err = %v, want ErrDimensions", err)
 	}
 }

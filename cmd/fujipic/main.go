@@ -121,6 +121,7 @@ func runServe() error {
 	if err != nil {
 		return err
 	}
+	buckets.SetLogger(log)
 	if err := buckets.EnsureDefault(ctx, cfg.S3Endpoint, cfg.S3Region, cfg.S3Bucket, cfg.S3ForcePathStyle); err != nil {
 		return err
 	}
@@ -234,9 +235,9 @@ func newStorage(ctx context.Context, cfg *config.Config) (storage.Store, error) 
 func newPurger(cfg *config.Config) cdn.Purger {
 	switch cfg.CDNPurgeProvider {
 	case "cloudflare":
-		return &cdn.Cloudflare{ZoneID: cfg.CDNZoneID, Token: cfg.CDNPurgeToken}
+		return &cdn.Cloudflare{ZoneID: cfg.CDNZoneID, Token: cfg.CDNPurgeToken, Client: cdn.DefaultHTTPClient()}
 	case "generic":
-		return &cdn.Generic{Endpoint: cfg.CDNPurgeEndpoint, Token: cfg.CDNPurgeToken}
+		return &cdn.Generic{Endpoint: cfg.CDNPurgeEndpoint, Token: cfg.CDNPurgeToken, Client: cdn.DefaultHTTPClient()}
 	default:
 		return cdn.None{}
 	}

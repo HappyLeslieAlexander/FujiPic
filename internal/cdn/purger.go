@@ -8,8 +8,24 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 )
+
+func noRedirects(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+// DefaultHTTPClient returns an HTTP client configured for CDN purge requests
+// with bounded timeout and disabled redirect following.
+func DefaultHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout:       15 * time.Second,
+		CheckRedirect: noRedirects,
+	}
+}
+
+var defaultHTTPClient = DefaultHTTPClient()
 
 type Purger interface {
 	// Purge invalidates one image URL. Returning an error schedules a retry.
@@ -50,7 +66,7 @@ func (c *Cloudflare) PurgeBatch(ctx context.Context, urls []string) error {
 	body, _ := json.Marshal(map[string]any{"files": urls})
 	endpoint := c.Endpoint
 	if endpoint == "" {
-		endpoint = fmt.Sprintf("https://api.cloudflare.com/client/v4/zones/%s/purge_cache", c.ZoneID)
+		endpoint = fmt.Sprintf("https://api.cloudflare.com/client/v4/zones/%s/purge_cache", url.PathEscape(c.ZoneID))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -60,7 +76,7 @@ func (c *Cloudflare) PurgeBatch(ctx context.Context, urls []string) error {
 	req.Header.Set("Content-Type", "application/json")
 	client := c.Client
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = defaultHTTPClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -113,7 +129,7 @@ func (g *Generic) PurgeBatch(ctx context.Context, urls []string) error {
 	req.Header.Set("Content-Type", "application/json")
 	client := g.Client
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = defaultHTTPClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {

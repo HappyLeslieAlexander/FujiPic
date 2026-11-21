@@ -10,6 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -335,4 +338,212 @@ func TestMaintenanceSkipsDisabledPurger(t *testing.T) {
 	if len(pending) != 1 {
 		t.Fatalf("disabled purger removed queue entry: %+v", pending)
 	}
+}
+
+type selectiveBatchPurger struct {
+	poison  map[string]bool
+	batches [][]string
+	onCall  func(urls []string)
+}
+
+func (p *selectiveBatchPurger) Enabled() bool { return true }
+func (p *selectiveBatchPurger) Name() string  { return "selective" }
+func (p *selectiveBatchPurger) Purge(ctx context.Context, url string) error {
+	return p.PurgeBatch(ctx, []string{url})
+}
+func (p *selectiveBatchPurger) PurgeBatch(ctx context.Context, urls []string) error {
+	cp := append([]string(nil), urls...)
+	p.batches = append(p.batches, cp)
+	if p.onCall != nil {
+		p.onCall(cp)
+	}
+	for _, u := range urls {
+		if p.poison[u] {
+			return errors.New("poison url rejected: " + u)
+		}
+	}
+	return nil
+}
+
+func TestMaintenancePurgeCDNSplitsBatchOnPoisonURL(t *testing.T) {
+	ctx := context.Background()
+	database, err := db.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	st := store.New(database)
+
+	urls := []string{
+		"https://img.example.com/i/ok1.png",
+		"https://img.example.com/i/poison1.png",
+		"https://img.example.com/i/ok2.png",
+		"https://img.example.com/i/ok3.png",
+		"https://img.example.com/i/poison2.png",
+	}
+	for _, u := range urls {
+		if err := st.AddCDNPurge(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	purger := &selectiveBatchPurger{
+		poison: map[string]bool{
+			"https://img.example.com/i/poison1.png": true,
+			"https://img.example.com/i/poison2.png": true,
+		},
+	}
+	m := &Maintenance{
+		Store:  st,
+		Purger: purger,
+		Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	m.purgeCDN(ctx)
+
+	if len(purger.batches) < 2 || len(purger.batches[0]) != 5 {
+		t.Fatalf("expected initial 5-URL batch followed by splits, got %v", purger.batches)
+	}
+	if _, err := database.Exec(`UPDATE cdn_purges SET next_attempt_at=0`); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := st.PendingCDNPurges(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 2 {
+		t.Fatalf("pending = %+v, want only the 2 poison URLs", pending)
+	}
+	for _, p := range pending {
+		if !purger.poison[p.URL] || p.Attempts != 1 || p.LastError == "" {
+			t.Fatalf("unexpected pending entry: %+v", p)
+		}
+	}
+}
+
+func TestMaintenancePurgeCDNCanceledContextStopsSplit(t *testing.T) {
+	baseCtx, cancel := context.WithCancel(context.Background())
+	database, err := db.Open(baseCtx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	st := store.New(database)
+
+	urls := []string{
+		"https://img.example.com/i/1.png",
+		"https://img.example.com/i/2.png",
+		"https://img.example.com/i/3.png",
+		"https://img.example.com/i/4.png",
+	}
+	for _, u := range urls {
+		if err := st.AddCDNPurge(baseCtx, u); err != nil {
+			t.Fatal(err)
+		}
+	}
+	purger := &selectiveBatchPurger{
+		poison: map[string]bool{"https://img.example.com/i/1.png": true},
+		onCall: func(_ []string) { cancel() },
+	}
+	m := &Maintenance{
+		Store:  st,
+		Purger: purger,
+		Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	m.purgeCDN(baseCtx)
+
+	if len(purger.batches) != 1 {
+		t.Fatalf("canceled context should stop recursive splitting after 1st batch, got %d batches", len(purger.batches))
+	}
+	pending, err := st.PendingCDNPurges(context.Background(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 4 {
+		t.Fatalf("pending count = %d, want 4", len(pending))
+	}
+	for _, p := range pending {
+		if p.Attempts != 0 {
+			t.Fatalf("canceled split recorded failure on %+v", p)
+		}
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type panicThenOKPurger struct {
+	calls atomic.Int64
+	done  chan struct{}
+}
+
+func (p *panicThenOKPurger) Enabled() bool { return true }
+func (p *panicThenOKPurger) Name() string  { return "panic-once" }
+func (p *panicThenOKPurger) Purge(ctx context.Context, url string) error {
+	if p.calls.Add(1) == 1 {
+		panic("boom in purger")
+	}
+	select {
+	case <-p.done:
+	default:
+		close(p.done)
+	}
+	return nil
+}
+
+func TestMaintenanceRunRecoversFromPanic(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	database, err := db.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	st := store.New(database)
+	if err := st.AddCDNPurge(ctx, "https://img.example.com/i/panic.png"); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs syncBuffer
+	purger := &panicThenOKPurger{done: make(chan struct{})}
+	m := &Maintenance{
+		Store:    st,
+		Buckets:  &mapBuckets{def: storage.NewMemory()},
+		Purger:   purger,
+		Interval: 10 * time.Millisecond,
+		Log:      slog.New(slog.NewTextHandler(&logs, nil)),
+	}
+	doneRun := make(chan struct{})
+	go func() {
+		defer close(doneRun)
+		m.Run(ctx)
+	}()
+
+	select {
+	case <-purger.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("maintenance worker did not continue after panic")
+	}
+	cancel()
+	<-doneRun
+
+	out := logs.String()
+	if !strings.Contains(out, "maintenance worker panic") || !strings.Contains(out, "boom in purger") || !strings.Contains(out, "stack=") {
+		t.Fatalf("missing panic/stack log in: %s", out)
+	}
+	// Also confirm nil Log falls back to slog.Default() without panicking.
+	mNilLog := &Maintenance{Store: st, Buckets: &mapBuckets{def: storage.NewMemory()}, Purger: &panicThenOKPurger{done: make(chan struct{})}}
+	mNilLog.runTask(context.Background(), func(context.Context) { panic("nil logger safe") })
 }

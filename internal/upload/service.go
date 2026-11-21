@@ -175,34 +175,31 @@ func (s *Service) Upload(ctx context.Context, user *model.User, r io.Reader, fil
 
 // Delete soft-deletes an image, removes the object and enqueues a CDN purge.
 func (s *Service) Delete(ctx context.Context, userID, imageID, ip string) error {
-	return s.deleteImage(ctx, userID, userID, imageID, ip, "image.delete")
+	return s.deleteImage(ctx, userID, userID, imageID, ip, "image.delete", false)
 }
 
-var ErrAdminRequired = errors.New("active administrator required")
+var ErrAdminRequired = store.ErrAdminRequired
 
-// DeleteAsAdmin rechecks the actor against the database, then uses the same
-// quota, object-cleanup and CDN-purge transaction as an owner's deletion.
+// DeleteAsAdmin verifies active administrator status inside the soft-delete
+// transaction, then removes the object and records the audit entry.
 func (s *Service) DeleteAsAdmin(ctx context.Context, actorID, imageID, ip string) error {
-	actor, err := s.Store.UserByID(ctx, actorID)
-	if err != nil {
-		return err
-	}
-	if !actor.IsAdmin() || !actor.IsActive() {
-		return ErrAdminRequired
-	}
-	img, err := s.Store.AdminImageByID(ctx, imageID)
-	if err != nil {
-		return err
-	}
-	return s.deleteImage(ctx, img.UserID, actorID, imageID, ip, "admin.image_delete")
+	return s.deleteImage(ctx, "", actorID, imageID, ip, "admin.image_delete", true)
 }
 
-func (s *Service) deleteImage(ctx context.Context, userID, actorID, imageID, ip, action string) error {
+func (s *Service) deleteImage(ctx context.Context, userID, actorID, imageID, ip, action string, asAdmin bool) error {
 	bases := append([]string{s.PublicBase}, s.PublicAliases...)
 	if s.DisablePurge {
 		bases = nil
 	}
-	img, err := s.Store.SoftDeleteImageWithPurge(ctx, userID, imageID, bases...)
+	var (
+		img *model.Image
+		err error
+	)
+	if asAdmin {
+		img, err = s.Store.SoftDeleteImageAsAdminWithPurge(ctx, actorID, imageID, bases...)
+	} else {
+		img, err = s.Store.SoftDeleteImageWithPurge(ctx, userID, imageID, bases...)
+	}
 	if err != nil {
 		return err
 	}
@@ -213,39 +210,41 @@ func (s *Service) deleteImage(ctx context.Context, userID, actorID, imageID, ip,
 	if bucketID == "" {
 		bucketID = model.DefaultBucketID
 	}
-	pending, err := s.Store.HasPendingDelete(ctx, img.ObjectKey, bucketID)
+	hasCtx, cancelHas := cleanupContext(ctx)
+	pending, err := s.Store.HasPendingDelete(hasCtx, img.ObjectKey, bucketID)
+	cancelHas()
 	if err != nil {
-		return err
-	}
-	if !pending {
+		s.Log.Warn("check pending delete failed; leaving queued for retry", "bucket", bucketID, "key", img.ObjectKey, "err", err)
+	} else if !pending {
 		// This is an idempotent replay after cleanup completed. The original
 		// bucket may have been removed and its soft-deleted rows detached.
 		return nil
-	}
-	objects, resolveErr := s.Buckets.Resolve(ctx, bucketID)
-	if resolveErr != nil {
-		s.Log.Warn("resolve bucket for delete failed; queued for retry", "bucket", bucketID, "key", img.ObjectKey, "err", resolveErr)
-		cleanupCtx, cancelCleanup := cleanupContext(ctx)
-		if err := s.Store.AddPendingDelete(cleanupCtx, img.ObjectKey, bucketID); err != nil {
-			s.Log.Error("queue pending delete", "key", img.ObjectKey, "err", err)
-		}
-		cancelCleanup()
-	} else if err := objects.Delete(ctx, img.ObjectKey); err != nil {
-		s.Log.Warn("delete object failed; queued for retry", "key", img.ObjectKey, "err", err)
-		cleanupCtx, cancelCleanup := cleanupContext(ctx)
-		if err := s.Store.AddPendingDelete(cleanupCtx, img.ObjectKey, bucketID); err != nil {
-			s.Log.Error("queue pending delete", "key", img.ObjectKey, "err", err)
-		}
-		cancelCleanup()
 	} else {
-		// SoftDeleteImage queued the object transactionally. The object is
-		// gone now, so drop the retry entry; otherwise every deletion would
-		// leave a pending row that the worker later fails to resolve.
-		cleanupCtx, cancelCleanup := cleanupContext(ctx)
-		if err := s.Store.RemovePendingDelete(cleanupCtx, img.ObjectKey, bucketID); err != nil {
-			s.Log.Error("remove pending delete", "key", img.ObjectKey, "err", err)
+		objects, resolveErr := s.Buckets.Resolve(ctx, bucketID)
+		if resolveErr != nil {
+			s.Log.Warn("resolve bucket for delete failed; queued for retry", "bucket", bucketID, "key", img.ObjectKey, "err", resolveErr)
+			cleanupCtx, cancelCleanup := cleanupContext(ctx)
+			if err := s.Store.AddPendingDelete(cleanupCtx, img.ObjectKey, bucketID); err != nil {
+				s.Log.Error("queue pending delete", "key", img.ObjectKey, "err", err)
+			}
+			cancelCleanup()
+		} else if err := objects.Delete(ctx, img.ObjectKey); err != nil {
+			s.Log.Warn("delete object failed; queued for retry", "key", img.ObjectKey, "err", err)
+			cleanupCtx, cancelCleanup := cleanupContext(ctx)
+			if err := s.Store.AddPendingDelete(cleanupCtx, img.ObjectKey, bucketID); err != nil {
+				s.Log.Error("queue pending delete", "key", img.ObjectKey, "err", err)
+			}
+			cancelCleanup()
+		} else {
+			// SoftDeleteImage queued the object transactionally. The object is
+			// gone now, so drop the retry entry; otherwise every deletion would
+			// leave a pending row that the worker later fails to resolve.
+			cleanupCtx, cancelCleanup := cleanupContext(ctx)
+			if err := s.Store.RemovePendingDelete(cleanupCtx, img.ObjectKey, bucketID); err != nil {
+				s.Log.Error("remove pending delete", "key", img.ObjectKey, "err", err)
+			}
+			cancelCleanup()
 		}
-		cancelCleanup()
 	}
 	cleanupCtx, cancelCleanup := cleanupContext(ctx)
 	defer cancelCleanup()

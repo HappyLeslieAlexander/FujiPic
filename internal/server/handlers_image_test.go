@@ -63,3 +63,17 @@ func TestMaxRequestBytesSaturates(t *testing.T) {
 		t.Fatalf("maxRequestBytes(%d) = %d, want %d", limit, got, limit+(1<<20))
 	}
 }
+
+func TestWriteObjectHeadersOmitsContentLengthForUnknownSize(t *testing.T) {
+	hUnknown := make(http.Header)
+	writeObjectHeaders(hUnknown, &storage.Object{Size: -1, StatusCode: http.StatusOK}, "image/png", 123)
+	if got := hUnknown.Get("Content-Length"); got != "" {
+		t.Fatalf("Content-Length for unknown size = %q, want empty", got)
+	}
+
+	hEmpty := make(http.Header)
+	writeObjectHeaders(hEmpty, &storage.Object{Size: 0, StatusCode: http.StatusOK}, "image/png", 0)
+	if got := hEmpty.Get("Content-Length"); got != "0" {
+		t.Fatalf("Content-Length for zero-byte object = %q, want \"0\"", got)
+	}
+}

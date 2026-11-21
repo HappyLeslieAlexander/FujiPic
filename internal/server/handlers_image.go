@@ -167,7 +167,7 @@ func writeObjectHeaders(h http.Header, obj *storage.Object, fallbackMIME string,
 		// recorded at upload time.
 		h.Set("Content-Range", fmt.Sprintf("bytes */%d", fallbackSize))
 	}
-	if obj.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+	if obj.StatusCode != http.StatusRequestedRangeNotSatisfiable && obj.Size >= 0 {
 		h.Set("Content-Length", strconv.FormatInt(obj.Size, 10))
 	}
 }
