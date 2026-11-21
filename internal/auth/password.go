@@ -8,7 +8,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -57,8 +59,17 @@ const (
 // ValidPasswordLength reports whether password contains between
 // MinPasswordChars and MaxPasswordChars Unicode code points.
 func ValidPasswordLength(password string) bool {
+	if len(password) > MaxPasswordChars*utf8.UTFMax {
+		return false
+	}
 	n := utf8.RuneCountInString(password)
 	return n >= MinPasswordChars && n <= MaxPasswordChars
+}
+
+// PasswordExceedsMaxLength reports whether password exceeds MaxPasswordChars
+// Unicode code points (or its maximum possible UTF-8 byte length).
+func PasswordExceedsMaxLength(password string) bool {
+	return len(password) > MaxPasswordChars*utf8.UTFMax || utf8.RuneCountInString(password) > MaxPasswordChars
 }
 
 // HashPassword returns a PHC-formatted Argon2id hash.
@@ -71,6 +82,10 @@ func HashPasswordContext(ctx context.Context, password string) (string, error) {
 		return "", err
 	}
 	defer passwordGate.Release()
+	return hashPassword(password)
+}
+
+func hashPassword(password string) (string, error) {
 	salt := make([]byte, argonSaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
@@ -92,21 +107,42 @@ func VerifyPasswordContext(ctx context.Context, password, encoded string) (bool,
 		return false, err
 	}
 	defer passwordGate.Release()
+	return verifyPassword(password, encoded)
+}
+
+func verifyPassword(password, encoded string) (bool, error) {
 	parts := strings.Split(encoded, "$")
-	if len(parts) != 6 || parts[1] != "argon2id" {
+	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
 		return false, ErrInvalidHash
 	}
-	var version int
-	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil {
+	vStr, ok := strings.CutPrefix(parts[2], "v=")
+	if !ok {
 		return false, ErrInvalidHash
 	}
-	var memory uint32
-	var iterations uint32
-	var parallelism uint8
-	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &iterations, &parallelism); err != nil {
+	version, err := strconv.Atoi(vStr)
+	if err != nil || version != argon2.Version || parts[2] != fmt.Sprintf("v=%d", version) {
 		return false, ErrInvalidHash
 	}
-	if version != argon2.Version {
+	paramParts := strings.Split(parts[3], ",")
+	if len(paramParts) != 3 {
+		return false, ErrInvalidHash
+	}
+	mStr, okM := strings.CutPrefix(paramParts[0], "m=")
+	tStr, okT := strings.CutPrefix(paramParts[1], "t=")
+	pStr, okP := strings.CutPrefix(paramParts[2], "p=")
+	if !okM || !okT || !okP {
+		return false, ErrInvalidHash
+	}
+	mVal, errM := strconv.ParseUint(mStr, 10, 32)
+	tVal, errT := strconv.ParseUint(tStr, 10, 32)
+	pVal, errP := strconv.ParseUint(pStr, 10, 8)
+	if errM != nil || errT != nil || errP != nil {
+		return false, ErrInvalidHash
+	}
+	memory := uint32(mVal)
+	iterations := uint32(tVal)
+	parallelism := uint8(pVal)
+	if parts[3] != fmt.Sprintf("m=%d,t=%d,p=%d", memory, iterations, parallelism) {
 		return false, ErrInvalidHash
 	}
 	// Reject degenerate or absurd parameters. Without these checks a
@@ -116,12 +152,12 @@ func VerifyPasswordContext(ctx context.Context, password, encoded string) (bool,
 		parallelism < 1 || parallelism > 16 {
 		return false, ErrInvalidHash
 	}
-	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
-	if err != nil {
+	salt, err := base64.RawStdEncoding.Strict().DecodeString(parts[4])
+	if err != nil || base64.RawStdEncoding.EncodeToString(salt) != parts[4] {
 		return false, ErrInvalidHash
 	}
-	want, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil {
+	want, err := base64.RawStdEncoding.Strict().DecodeString(parts[5])
+	if err != nil || base64.RawStdEncoding.EncodeToString(want) != parts[5] {
 		return false, ErrInvalidHash
 	}
 	if len(salt) < 8 || len(salt) > 64 || len(want) < 16 || len(want) > 64 {
@@ -131,8 +167,12 @@ func VerifyPasswordContext(ctx context.Context, password, encoded string) (bool,
 	return subtle.ConstantTimeCompare(got, want) == 1, nil
 }
 
-// dummyHash is used to keep login timing similar when the email is unknown.
-var dummyHash, _ = HashPassword("fujipic-dummy-password-not-used")
+// dummyHashOnce lazily creates the dummy PHC hash used to keep login timing
+// similar when the email is unknown. Callers must hold passwordGate before
+// invoking dummyHashOnce so ErrBusy/context.Canceled cannot poison it.
+var dummyHashOnce = sync.OnceValues(func() (string, error) {
+	return hashPassword("fujipic-dummy-password-not-used")
+})
 
 // DummyVerify burns approximately the same CPU as a real verification.
 func DummyVerify(password string) error {
@@ -140,7 +180,15 @@ func DummyVerify(password string) error {
 }
 
 func DummyVerifyContext(ctx context.Context, password string) error {
-	_, err := VerifyPasswordContext(ctx, password, dummyHash)
+	if err := acquirePassword(ctx); err != nil {
+		return err
+	}
+	defer passwordGate.Release()
+	encoded, err := dummyHashOnce()
+	if err != nil {
+		return err
+	}
+	_, err = verifyPassword(password, encoded)
 	return err
 }
 

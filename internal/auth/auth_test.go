@@ -1,7 +1,10 @@
 package auth
 
 import (
+	"context"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"fujipic/internal/id"
@@ -132,6 +135,135 @@ func TestValidPasswordLengthCountsCharacters(t *testing.T) {
 	for _, c := range cases {
 		if got := ValidPasswordLength(c.password); got != c.want {
 			t.Errorf("ValidPasswordLength(%q) = %v, want %v", c.password, got, c.want)
+		}
+	}
+}
+
+func TestVerifyPasswordStrictPHCParsing(t *testing.T) {
+	hash, err := HashPassword("correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.Split(hash, "$")
+	if len(parts) != 6 {
+		t.Fatalf("unexpected hash format: %q", hash)
+	}
+	with := func(idx int, val string) string {
+		cp := append([]string(nil), parts...)
+		cp[idx] = val
+		return strings.Join(cp, "$")
+	}
+
+	malformedCases := map[string]string{
+		"non-empty prefix":         "x" + hash,
+		"wrong algorithm":          with(1, "argon2i"),
+		"too few parts":            strings.Join(parts[:5], "$"),
+		"too many parts":           hash + "$extra",
+		"version trailing chars":   with(2, "v=19foo"),
+		"version whitespace":       with(2, "v= 19"),
+		"version plus sign":        with(2, "v=+19"),
+		"version leading zero":     with(2, "v=019"),
+		"params extra field":       with(3, "m=65536,t=3,p=2,x=1"),
+		"params trailing chars":    with(3, "m=65536,t=3,p=2foo"),
+		"params whitespace":        with(3, "m= 65536,t=3,p=2"),
+		"params plus sign":         with(3, "m=65536,t=+3,p=2"),
+		"params leading zero":      with(3, "m=65536,t=3,p=02"),
+		"salt embedded newline":    with(4, parts[4][:4]+"\n"+parts[4][4:]),
+		"digest embedded carriage": with(5, parts[5][:4]+"\r"+parts[5][4:]),
+		"salt padded":              with(4, parts[4]+"=="),
+		// Non-zero trailing pad bits in a 16-byte base64 string (last char altered in unused bits)
+		"salt non-canonical bits": func() string {
+			last := parts[4][len(parts[4])-1]
+			alt := byte('B')
+			if last == 'B' {
+				alt = 'C'
+			}
+			return with(4, parts[4][:len(parts[4])-1]+string(alt))
+		}(),
+	}
+	for name, malformed := range malformedCases {
+		ok, err := VerifyPassword("correct horse battery staple", malformed)
+		if !errors.Is(err, ErrInvalidHash) || ok {
+			t.Errorf("%s (%q): VerifyPassword = %v, %v; want false, ErrInvalidHash", name, malformed, ok, err)
+		}
+	}
+}
+
+func TestDummyVerifyLazyInitializationNotPoisoned(t *testing.T) {
+	// Canceled context must fail at admission without poisoning dummyHashOnce.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := DummyVerifyContext(ctx, "password123"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled DummyVerifyContext = %v, want context.Canceled", err)
+	}
+
+	// Busy passwordGate must return ErrBusy without poisoning dummyHashOnce.
+	if err := passwordGate.Acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	errBusy := DummyVerify("password123")
+	passwordGate.Release()
+	if !errors.Is(errBusy, ErrBusy) {
+		t.Fatalf("busy DummyVerify = %v, want ErrBusy", errBusy)
+	}
+
+	// Subsequent DummyVerify must succeed cleanly.
+	if err := DummyVerify("password123"); err != nil {
+		t.Fatalf("DummyVerify after canceled/busy = %v", err)
+	}
+
+	// Concurrent callers of dummyHashOnce and DummyVerify must be race-free.
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			encoded, err := dummyHashOnce()
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !strings.HasPrefix(encoded, "$argon2id$v=19$") {
+				errs <- errors.New("unexpected dummy hash prefix: " + encoded)
+			}
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := DummyVerify("password123"); err != nil && !errors.Is(err, ErrBusy) {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent dummy verify failed: %v", err)
+	}
+}
+
+func TestPasswordExceedsMaxLength(t *testing.T) {
+	cases := []struct {
+		name     string
+		password string
+		want     bool
+	}{
+		{"empty", "", false},
+		{"short", "abc", false},
+		{"ascii 200", strings.Repeat("a", 200), false},
+		{"ascii 201", strings.Repeat("a", 201), true},
+		{"cjk 200 (600 bytes)", strings.Repeat("密", 200), false},
+		{"cjk 201 (603 bytes)", strings.Repeat("密", 201), true},
+		{"emoji 200 (800 bytes)", strings.Repeat("😀", 200), false},
+		{"emoji 201 (804 bytes)", strings.Repeat("😀", 201), true},
+		{"801 ascii bytes", strings.Repeat("x", 801), true},
+	}
+	for _, tc := range cases {
+		if got := PasswordExceedsMaxLength(tc.password); got != tc.want {
+			t.Errorf("%s: PasswordExceedsMaxLength = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

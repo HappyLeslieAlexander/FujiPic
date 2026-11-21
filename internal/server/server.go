@@ -748,18 +748,29 @@ func (s *Server) clientIP(r *http.Request) string {
 		host = r.RemoteAddr
 	}
 	remoteIP, parseErr := netip.ParseAddr(strings.TrimSpace(host))
+	if parseErr == nil {
+		remoteIP = remoteIP.Unmap()
+	}
 	if parseErr == nil && s.cfg.TrustProxy && s.cfg.ClientIPHeader != "" && s.cfg.IsTrustedProxy(remoteIP) {
-		if v := strings.TrimSpace(r.Header.Get(s.cfg.ClientIPHeader)); v != "" {
-			parts := strings.Split(v, ",")
+		var parts []string
+		for _, v := range r.Header.Values(s.cfg.ClientIPHeader) {
+			for _, part := range strings.Split(v, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					parts = append(parts, trimmed)
+				}
+			}
+		}
+		if len(parts) > 0 {
 			// Proxies append the peer address they observed, so walk from the
 			// nearest hop outward and take the first address the trusted chain
 			// can vouch for. Taking the leftmost entry would let a client
 			// spoof its address on proxies that preserve incoming values.
 			for i := len(parts) - 1; i >= 0; i-- {
-				ip, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
+				ip, err := netip.ParseAddr(parts[i])
 				if err != nil {
 					continue
 				}
+				ip = ip.Unmap()
 				if !s.cfg.IsTrustedProxy(ip) {
 					return ip.String()
 				}
@@ -767,8 +778,8 @@ func (s *Server) clientIP(r *http.Request) string {
 			// Every hop is trusted (for example a private-network client);
 			// report the original address at the left of the chain.
 			for _, candidate := range parts {
-				if ip, err := netip.ParseAddr(strings.TrimSpace(candidate)); err == nil {
-					return ip.String()
+				if ip, err := netip.ParseAddr(candidate); err == nil {
+					return ip.Unmap().String()
 				}
 			}
 		}

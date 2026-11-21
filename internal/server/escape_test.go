@@ -92,6 +92,46 @@ func TestClientIPIgnoresSpoofedForwardedChain(t *testing.T) {
 	if got := s.clientIP(allTrusted); got != "10.1.2.3" {
 		t.Fatalf("all-trusted forwarded IP = %q, want leftmost origin", got)
 	}
+
+	// IPv4-mapped IPv6 peer and header entries must be unmapped consistently.
+	mappedPeer := httptest.NewRequest(http.MethodGet, "/", nil)
+	mappedPeer.RemoteAddr = "[::ffff:127.0.0.1]:1234"
+	mappedPeer.Header.Set("X-Forwarded-For", "198.51.100.20, ::ffff:127.0.0.5")
+	if got := s.clientIP(mappedPeer); got != "198.51.100.20" {
+		t.Fatalf("mapped peer + mapped trusted hop = %q, want 198.51.100.20", got)
+	}
+
+	mappedUntrusted := httptest.NewRequest(http.MethodGet, "/", nil)
+	mappedUntrusted.RemoteAddr = "[::ffff:203.0.113.10]:1234"
+	mappedUntrusted.Header.Set("X-Forwarded-For", "198.51.100.20")
+	if got := s.clientIP(mappedUntrusted); got != "203.0.113.10" {
+		t.Fatalf("mapped untrusted peer = %q, want 203.0.113.10", got)
+	}
+
+	mappedClient := httptest.NewRequest(http.MethodGet, "/", nil)
+	mappedClient.RemoteAddr = "127.0.0.1:1234"
+	mappedClient.Header.Set("X-Forwarded-For", "::ffff:198.51.100.20")
+	if got := s.clientIP(mappedClient); got != "198.51.100.20" {
+		t.Fatalf("mapped client IP = %q, want 198.51.100.20", got)
+	}
+
+	// Multiple X-Forwarded-For header lines must be combined in order so an
+	// earlier spoofed line cannot hide a later proxy-appended header line.
+	multiHeader := httptest.NewRequest(http.MethodGet, "/", nil)
+	multiHeader.RemoteAddr = "127.0.0.1:1234"
+	multiHeader.Header.Add("X-Forwarded-For", "198.51.100.99")
+	multiHeader.Header.Add("X-Forwarded-For", "203.0.113.7")
+	if got := s.clientIP(multiHeader); got != "203.0.113.7" {
+		t.Fatalf("multi-header XFF = %q, want 203.0.113.7", got)
+	}
+
+	multiHeaderChained := httptest.NewRequest(http.MethodGet, "/", nil)
+	multiHeaderChained.RemoteAddr = "127.0.0.1:1234"
+	multiHeaderChained.Header.Add("X-Forwarded-For", "198.51.100.99")
+	multiHeaderChained.Header.Add("X-Forwarded-For", "203.0.113.7, ::ffff:127.0.0.5")
+	if got := s.clientIP(multiHeaderChained); got != "203.0.113.7" {
+		t.Fatalf("multi-header chained XFF = %q, want 203.0.113.7", got)
+	}
 }
 
 func TestTruncatePreservesUTF8(t *testing.T) {

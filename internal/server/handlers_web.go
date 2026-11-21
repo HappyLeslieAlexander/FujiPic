@@ -65,7 +65,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := normalizeEmail(r.PostForm.Get("email"))
-	password := r.FormValue("password")
+	password := r.PostForm.Get("password")
 	if email == "" || password == "" {
 		s.render(w, r, "login", pageData{Title: "登录", Email: email, Error: "请输入邮箱和密码。"})
 		return
@@ -80,6 +80,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.limiter.allow("login:email:"+rateIP(ip)+":"+email, 5, time.Minute) {
 		s.render(w, r, "login", pageData{Title: "登录", Email: email, Error: "尝试次数过多，请稍后再试。"})
+		return
+	}
+	if auth.PasswordExceedsMaxLength(password) {
+		s.render(w, r, "login", pageData{Title: "登录", Email: email, Error: "邮箱或密码不正确。"})
 		return
 	}
 	user, err := s.store.UserByEmail(r.Context(), email)

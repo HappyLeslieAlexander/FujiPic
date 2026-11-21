@@ -3142,6 +3142,91 @@ func TestRegisterRejectsShortMultibytePassword(t *testing.T) {
 	}
 }
 
+func TestLoginRejectsOversizedPasswordUniformlyWithoutHittingStore(t *testing.T) {
+	t.Run("oversized_uniform_and_bypasses_store", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		env.register(t, env.client, "user@example.com", "password123", "")
+
+		postLogin := func(email, password string) (int, string, []*http.Cookie) {
+			t.Helper()
+			c := env.newClient()
+			csrf := env.csrf(t, c)
+			resp, err := c.PostForm(env.ts.URL+"/login", url.Values{
+				"csrf": {csrf}, "email": {email}, "password": {password},
+			})
+			if err != nil {
+				t.Fatalf("login post: %v", err)
+			}
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(resp.Body)
+			return resp.StatusCode, string(body), resp.Cookies()
+		}
+
+		for _, tc := range []struct {
+			name     string
+			email    string
+			password string
+		}{
+			{"existing 201 ascii", "user@example.com", strings.Repeat("a", 201)},
+			{"unknown 201 ascii", "ghost@example.com", strings.Repeat("a", 201)},
+			{"existing 201 multibyte", "user@example.com", strings.Repeat("密", 201)},
+			{"unknown 801 bytes", "ghost@example.com", strings.Repeat("x", 801)},
+		} {
+			status, body, cookies := postLogin(tc.email, tc.password)
+			if status != http.StatusOK || !strings.Contains(body, "邮箱或密码不正确") {
+				t.Fatalf("%s: status=%d body=%s", tc.name, status, truncate(body, 300))
+			}
+			for _, ck := range cookies {
+				if ck.Name == "fujipic_session" && ck.Value != "" {
+					t.Fatalf("%s: unexpectedly created session cookie", tc.name)
+				}
+			}
+		}
+
+		// Close the DB to prove oversized passwords short-circuit before
+		// s.store.UserByEmail and Argon2id hashing (normal passwords fail with 500).
+		if err := env.db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		status, body, _ := postLogin("user@example.com", strings.Repeat("密", 201))
+		if status != http.StatusOK || !strings.Contains(body, "邮箱或密码不正确") {
+			t.Fatalf("oversized password hit closed DB: status=%d body=%s", status, truncate(body, 300))
+		}
+		normalStatus, _, _ := postLogin("user@example.com", "password123")
+		if normalStatus != http.StatusInternalServerError {
+			t.Fatalf("normal password against closed DB = %d, want 500", normalStatus)
+		}
+	})
+
+	t.Run("accepts_200_multibyte_and_short_legacy_passwords", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		longMultibyte := strings.Repeat("密", 200)
+		env.register(t, env.client, "multi@example.com", longMultibyte, "")
+		c1 := env.newClient()
+		env.login(t, c1, "multi@example.com", longMultibyte)
+
+		legacyHash, err := auth.HashPassword("shortpw")
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().Unix()
+		if err := env.store.CreateUser(context.Background(), &model.User{
+			ID:           id.New("usr"),
+			Email:        "legacy@example.com",
+			PasswordHash: legacyHash,
+			Role:         "user",
+			Status:       "active",
+			QuotaBytes:   1 << 30,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		c2 := env.newClient()
+		env.login(t, c2, "legacy@example.com", "shortpw")
+	})
+}
+
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s

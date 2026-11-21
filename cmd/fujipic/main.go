@@ -14,7 +14,9 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"os"
 	"os/signal"
@@ -177,21 +179,35 @@ func runServe() error {
 		maint.Run(ctx)
 	}()
 
-	httpServer := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           srv.Handler(),
+	httpServer := newHTTPServer(cfg.ListenAddr, srv.Handler(), log)
+	log.Info("fujipic listening", "addr", cfg.ListenAddr, "env", cfg.AppEnv,
+		"storage", cfg.StorageDriver, "public_base", cfg.PublicBaseURL)
+	return serveAndShutdown(ctx, stop, httpServer, nil, 15*time.Second, &workerWG, log)
+}
+
+func newHTTPServer(addr string, handler http.Handler, log *slog.Logger) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelError),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       5 * time.Minute,
 		WriteTimeout:      5 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    1 << 20,
 	}
+}
 
+func serveAndShutdown(ctx context.Context, stop context.CancelFunc, httpServer *http.Server, ln net.Listener, shutdownTimeout time.Duration, workerWG *sync.WaitGroup, log *slog.Logger) error {
 	errCh := make(chan error, 1)
 	go func() {
-		log.Info("fujipic listening", "addr", cfg.ListenAddr, "env", cfg.AppEnv,
-			"storage", cfg.StorageDriver, "public_base", cfg.PublicBaseURL)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		var err error
+		if ln != nil {
+			err = httpServer.Serve(ln)
+		} else {
+			err = httpServer.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
@@ -203,14 +219,20 @@ func runServe() error {
 		return err
 	case <-ctx.Done():
 		log.Info("shutting down")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		err := httpServer.Shutdown(shutdownCtx)
 		if err != nil {
 			_ = httpServer.Close()
+			workerWG.Wait()
+			if errors.Is(err, context.DeadlineExceeded) {
+				log.Warn("http server shutdown timed out; forced close", "err", err)
+				return nil
+			}
+			return err
 		}
 		workerWG.Wait()
-		return err
+		return nil
 	}
 }
 
@@ -243,6 +265,14 @@ func newPurger(cfg *config.Config) cdn.Purger {
 	}
 }
 
+func isValidEmail(email string) bool {
+	if email == "" || len(email) > 254 || !strings.Contains(email, "@") {
+		return false
+	}
+	addr, err := mail.ParseAddress(email)
+	return err == nil && addr.Address == email
+}
+
 func bootstrapAdmin(ctx context.Context, cfg *config.Config, st *store.Store, log *slog.Logger) error {
 	bootstrapEmail := store.NormalizeEmail(cfg.BootstrapAdminEmail)
 	if bootstrapEmail == "" {
@@ -254,6 +284,9 @@ func bootstrapAdmin(ctx context.Context, cfg *config.Config, st *store.Store, lo
 	}
 	if count > 0 {
 		return nil
+	}
+	if !isValidEmail(bootstrapEmail) {
+		return errors.New("BOOTSTRAP_ADMIN_EMAIL must be a valid email address (max 254 bytes)")
 	}
 	if !auth.ValidPasswordLength(cfg.BootstrapAdminPassword) {
 		return errors.New("BOOTSTRAP_ADMIN_PASSWORD must be between 10 and 200 characters")
@@ -352,20 +385,14 @@ func runBackup(args []string) error {
 
 	// VACUUM INTO refuses to overwrite, and writing straight to the
 	// destination would destroy the previous backup if the operation failed.
-	// Write a sibling temp file first, then rename it into place atomically.
-	tmp, err := os.CreateTemp(filepath.Dir(*out), ".fujipic-backup-*")
+	// Create a private 0700 temp directory first, write inside it, then
+	// rename the backup into place atomically.
+	tmpDir, err := os.MkdirTemp(filepath.Dir(*out), ".fujipic-backup-*")
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Remove(tmpPath); err != nil {
-		return err
-	}
-	defer os.Remove(tmpPath)
+	defer os.RemoveAll(tmpDir)
+	tmpPath := filepath.Join(tmpDir, "backup.db")
 
 	oldUmask := syscall.Umask(0o077)
 	defer syscall.Umask(oldUmask)
@@ -385,9 +412,10 @@ func runBackup(args []string) error {
 	return nil
 }
 
-// sameDatabasePath reports whether out refers to the live SQLite database.
-// It compares cleaned absolute paths and, when both exist, the underlying
-// file identity so hard links and symlinks cannot slip through.
+// sameDatabasePath reports whether out refers to the live SQLite database or
+// its companion journal/WAL/SHM files. It compares cleaned absolute paths and,
+// when both exist, the underlying file identity so hard links and symlinks
+// cannot slip through.
 func sameDatabasePath(databasePath, out string) bool {
 	if strings.HasPrefix(databasePath, "file:") {
 		// SQLite decodes percent escapes in file: URIs. Comparing the raw
@@ -396,6 +424,9 @@ func sameDatabasePath(databasePath, out string) bool {
 		u, err := url.Parse(databasePath)
 		if err != nil {
 			return false // opening the invalid URI will fail before writing
+		}
+		if strings.EqualFold(u.Query().Get("mode"), "memory") {
+			return false
 		}
 		if u.Opaque != "" {
 			// Relative SQLite URIs such as file:data/fujipic.db are opaque
@@ -431,12 +462,33 @@ func sameDatabasePath(databasePath, out string) bool {
 		}
 		return p
 	}
-	if normalize(databasePath) == normalize(out) {
-		return true
-	}
-	dbInfo, dbErr := os.Stat(databasePath)
+	dbNorm := normalize(databasePath)
+	outNorm := normalize(out)
 	outInfo, outErr := os.Stat(out)
-	return dbErr == nil && outErr == nil && os.SameFile(dbInfo, outInfo)
+	candidates := []string{
+		databasePath,
+		databasePath + "-wal",
+		databasePath + "-shm",
+		databasePath + "-journal",
+	}
+	if dbNorm != "" && dbNorm != databasePath {
+		candidates = append(candidates,
+			dbNorm+"-wal",
+			dbNorm+"-shm",
+			dbNorm+"-journal",
+		)
+	}
+	for _, cand := range candidates {
+		if normalize(cand) == outNorm {
+			return true
+		}
+		if outErr == nil {
+			if candInfo, err := os.Stat(cand); err == nil && os.SameFile(candInfo, outInfo) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func runAdmin(args []string) error {
@@ -444,6 +496,11 @@ func runAdmin(args []string) error {
 		return errors.New("expected 'create' or 'reset-password'")
 	}
 	sub := args[0]
+	switch sub {
+	case "create", "reset-password":
+	default:
+		return fmt.Errorf("unknown admin subcommand %q", sub)
+	}
 	fs := flag.NewFlagSet("admin "+sub, flag.ContinueOnError)
 	email := fs.String("email", "", "admin email")
 	quotaMB := fs.Int64("quota-mb", 1024, "quota in MiB")
@@ -454,6 +511,9 @@ func runAdmin(args []string) error {
 	password := os.Getenv("FUJIPIC_ADMIN_PASSWORD")
 	if *email == "" || password == "" {
 		return errors.New("--email and FUJIPIC_ADMIN_PASSWORD are required")
+	}
+	if !isValidEmail(*email) {
+		return errors.New("--email must be a valid email address (max 254 bytes)")
 	}
 	if !auth.ValidPasswordLength(password) {
 		return errors.New("FUJIPIC_ADMIN_PASSWORD must be between 10 and 200 characters")
@@ -466,18 +526,23 @@ func runAdmin(args []string) error {
 		path = "./data/fujipic.db"
 	}
 	ctx := context.Background()
-	database, err := db.Open(ctx, path)
-	if err != nil {
-		return err
-	}
-	defer database.Close()
-	st := store.New(database)
-	hash, err := auth.HashPassword(password)
-	if err != nil {
-		return err
-	}
 	switch sub {
 	case "create":
+		database, err := db.Open(ctx, path)
+		if err != nil {
+			return err
+		}
+		defer database.Close()
+		st := store.New(database)
+		if _, err := st.UserByEmail(ctx, *email); err == nil {
+			return fmt.Errorf("user %s already exists", *email)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		hash, err := auth.HashPassword(password)
+		if err != nil {
+			return err
+		}
 		now := time.Now().Unix()
 		user := &model.User{
 			ID:           id.New("usr"),
@@ -498,9 +563,22 @@ func runAdmin(args []string) error {
 		fmt.Println("admin created:", *email)
 		return nil
 	case "reset-password":
-		user, err := st.UserByEmail(ctx, *email)
+		database, err := db.OpenExisting(ctx, path)
 		if err != nil {
+			return err
+		}
+		defer database.Close()
+		st := store.New(database)
+		user, err := st.UserByEmail(ctx, *email)
+		if errors.Is(err, store.ErrNotFound) {
 			return fmt.Errorf("user %s not found", *email)
+		}
+		if err != nil {
+			return err
+		}
+		hash, err := auth.HashPassword(password)
+		if err != nil {
+			return err
 		}
 		if err := st.UpdatePasswordAndRevokeCredentials(ctx, user.ID, hash, ""); err != nil {
 			return err

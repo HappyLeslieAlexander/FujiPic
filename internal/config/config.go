@@ -5,6 +5,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/mail"
 	"net/netip"
 	"net/url"
@@ -97,6 +98,11 @@ func Load() (*Config, error) {
 		}
 		return value
 	}
+	maxImageDimension := intValue("MAX_IMAGE_DIMENSION", 12000)
+	if maxImageDimension < 1 || maxImageDimension > math.MaxInt32 {
+		parseErrs = append(parseErrs, fmt.Errorf("MAX_IMAGE_DIMENSION must be between 1 and %d", math.MaxInt32))
+		maxImageDimension = 0
+	}
 	c := &Config{
 		AppEnv:                 env("APP_ENV", "production"),
 		AppBaseURL:             strings.TrimRight(env("APP_BASE_URL", "http://localhost:8080"), "/"),
@@ -116,7 +122,7 @@ func Load() (*Config, error) {
 		PublicBaseAliases:      envStringList("PUBLIC_BASE_ALIASES"),
 		MaxUploadBytes:         intValue("MAX_UPLOAD_BYTES", 10<<20),
 		MaxImagePixels:         intValue("MAX_IMAGE_PIXELS", 50_000_000),
-		MaxImageDimension:      int(intValue("MAX_IMAGE_DIMENSION", 12000)),
+		MaxImageDimension:      int(maxImageDimension),
 		DefaultQuotaBytes:      intValue("DEFAULT_QUOTA_BYTES", 1<<30),
 		AllowOpenRegistration:  boolValue("ALLOW_OPEN_REGISTRATION", false),
 		BootstrapAdminEmail:    env("BOOTSTRAP_ADMIN_EMAIL", ""),
@@ -213,14 +219,17 @@ func (c *Config) Validate() error {
 	if c.MaxUploadBytes <= 0 {
 		errs = append(errs, errors.New("MAX_UPLOAD_BYTES must be positive"))
 	}
-	if c.MaxImagePixels <= 0 || c.MaxImageDimension <= 0 {
-		errs = append(errs, errors.New("MAX_IMAGE_PIXELS and MAX_IMAGE_DIMENSION must be positive"))
+	if c.MaxImagePixels <= 0 || c.MaxImageDimension <= 0 || int64(c.MaxImageDimension) > math.MaxInt32 {
+		errs = append(errs, fmt.Errorf("MAX_IMAGE_PIXELS and MAX_IMAGE_DIMENSION must be positive (dimension <= %d)", math.MaxInt32))
 	}
 	if c.DefaultQuotaBytes <= 0 {
 		errs = append(errs, errors.New("DEFAULT_QUOTA_BYTES must be positive"))
 	}
 	if c.SessionTTL <= 0 {
 		errs = append(errs, errors.New("SESSION_TTL must be positive"))
+	}
+	if c.TokenTTL < 0 {
+		errs = append(errs, errors.New("TOKEN_TTL must be non-negative"))
 	}
 	switch c.StorageDriver {
 	case "s3":
@@ -252,6 +261,8 @@ func (c *Config) Validate() error {
 	case "cloudflare":
 		if c.CDNZoneID == "" || c.CDNPurgeToken == "" {
 			errs = append(errs, errors.New("CDN_PURGE_PROVIDER=cloudflare requires CDN_ZONE_ID and CDN_PURGE_TOKEN"))
+		} else if !validZoneID(c.CDNZoneID) {
+			errs = append(errs, errors.New("CDN_ZONE_ID contains invalid characters"))
 		}
 	case "generic":
 		if err := validHTTPURL(c.CDNPurgeEndpoint); err != nil {
@@ -285,18 +296,35 @@ func (c *Config) Validate() error {
 	return errors.Join(errs...)
 }
 
+func validZoneID(id string) bool {
+	if id == "" || len(id) > 128 || id == "." || id == ".." {
+		return false
+	}
+	return !strings.ContainsFunc(id, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-')
+	})
+}
+
 func parseTrustedPrefix(raw string) (netip.Prefix, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return netip.Prefix{}, fmt.Errorf("empty CIDR")
 	}
 	if strings.Contains(raw, "/") {
-		return netip.ParsePrefix(raw)
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return netip.Prefix{}, err
+		}
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
+		return p, nil
 	}
 	addr, err := netip.ParseAddr(raw)
 	if err != nil {
 		return netip.Prefix{}, err
 	}
+	addr = addr.Unmap()
 	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
@@ -305,6 +333,7 @@ func (c *Config) IsTrustedProxy(remoteIP netip.Addr) bool {
 	if !remoteIP.IsValid() {
 		return false
 	}
+	remoteIP = remoteIP.Unmap()
 	for _, raw := range c.TrustedProxyCIDRs {
 		if prefix, err := parseTrustedPrefix(raw); err == nil && prefix.Contains(remoteIP) {
 			return true
@@ -330,7 +359,7 @@ func envStringList(key string) []string {
 }
 
 func (c *Config) SecureCookies() bool {
-	return c.AppEnv == "production" || strings.HasPrefix(c.AppBaseURL, "https://")
+	return c.AppEnv == "production" || strings.HasPrefix(strings.ToLower(c.AppBaseURL), "https://")
 }
 
 func (c *Config) IsProduction() bool { return c.AppEnv == "production" }

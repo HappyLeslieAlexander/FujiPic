@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"net/netip"
+	"net/url"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -38,9 +40,11 @@ func (c *Config) validateTurnstile() error {
 			return errors.New("TURNSTILE_HOSTNAMES requires exact hostnames without URLs, ports or wildcards")
 		}
 		if addr, err := netip.ParseAddr(host); err == nil {
+			addr = addr.Unmap()
 			if c.IsProduction() && (addr.IsLoopback() || addr.IsUnspecified()) {
 				return errors.New("TURNSTILE_HOSTNAMES must not include loopback hosts in production")
 			}
+			host = addr.String()
 		} else {
 			for _, label := range strings.Split(host, ".") {
 				if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' || strings.ContainsFunc(label, func(r rune) bool {
@@ -54,6 +58,16 @@ func (c *Config) validateTurnstile() error {
 			}
 		}
 		c.TurnstileHostnames[i] = host
+	}
+	if err := validHTTPURL(c.AppBaseURL); err == nil {
+		app, _ := url.Parse(c.AppBaseURL)
+		appHost := NormalizeHostname(app.Host)
+		if addr, err := netip.ParseAddr(appHost); err == nil {
+			appHost = addr.Unmap().String()
+		}
+		if !slices.Contains(c.TurnstileHostnames, appHost) {
+			return errors.New("TURNSTILE_HOSTNAMES must include the APP_BASE_URL hostname")
+		}
 	}
 	return nil
 }

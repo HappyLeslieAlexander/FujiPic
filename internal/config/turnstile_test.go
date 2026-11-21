@@ -23,6 +23,9 @@ func TestTurnstileConfiguration(t *testing.T) {
 		{"localhost", "site-key", "secret-key", "localhost", true, false},
 		{"loopback", "site-key", "secret-key", "127.0.0.1", true, false},
 		{"ipv6-loopback", "site-key", "secret-key", "::1", true, false},
+		{"ipv4-mapped-loopback", "site-key", "secret-key", "::ffff:127.0.0.1", true, false},
+		{"ipv4-mapped-unspecified", "site-key", "secret-key", "::ffff:0.0.0.0", true, false},
+		{"mismatched-host", "site-key", "secret-key", "other.example.com", true, false},
 		{"dev", "site-key", "secret-key", "localhost", false, true},
 		{"test-key", "1x00000000000000000000AA", "secret-key", "pic.example.com", true, false},
 		{"test-secret", "site-key", "1x0000000000000000000000000000000AA", "pic.example.com", true, false},
@@ -47,5 +50,18 @@ func TestTurnstileConfiguration(t *testing.T) {
 				t.Fatal("configuration error exposed secret")
 			}
 		})
+	}
+
+	// APP_BASE_URL with port and uppercase host matches normalized TurnstileHostnames.
+	c := validConfig()
+	c.AppEnv = "production"
+	c.AppBaseURL = "https://PIC.EXAMPLE.COM:8443"
+	c.StorageDriver = "s3"
+	c.S3Bucket, c.S3AccessKeyID, c.S3SecretAccessKey = "test", "test", "test"
+	c.TurnstileSiteKey = "site-key"
+	c.TurnstileSecret = "secret-key"
+	c.TurnstileHostnames = []string{"pic.example.com"}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("uppercase/port APP_BASE_URL rejected: %v", err)
 	}
 }

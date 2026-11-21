@@ -6,6 +6,8 @@ import (
 	"testing"
 )
 
+const testPHCHash = "$argon2id$v=19$m=65536,t=3,p=2$c2FsdHNhbHRzYWx0c2FsdA$a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2U"
+
 func TestPasswordAdmissionCoversEveryPrimitive(t *testing.T) {
 	if err := passwordGate.Acquire(context.Background()); err != nil {
 		t.Fatal(err)
@@ -14,7 +16,7 @@ func TestPasswordAdmissionCoversEveryPrimitive(t *testing.T) {
 	if _, err := HashPassword("password123"); !errors.Is(err, ErrBusy) {
 		t.Fatal(err)
 	}
-	if _, err := VerifyPassword("password123", dummyHash); !errors.Is(err, ErrBusy) {
+	if _, err := VerifyPassword("password123", testPHCHash); !errors.Is(err, ErrBusy) {
 		t.Fatal(err)
 	}
 	if err := DummyVerify("password123"); !errors.Is(err, ErrBusy) {
@@ -28,7 +30,10 @@ func TestPasswordAdmissionHonorsCanceledRequest(t *testing.T) {
 	if _, err := HashPasswordContext(ctx, "password123"); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	if _, err := VerifyPasswordContext(ctx, "password123", dummyHash); !errors.Is(err, context.Canceled) {
+	if _, err := VerifyPasswordContext(ctx, "password123", testPHCHash); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if err := DummyVerifyContext(ctx, "password123"); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }
