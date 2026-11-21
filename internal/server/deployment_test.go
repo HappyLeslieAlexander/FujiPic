@@ -114,6 +114,7 @@ func TestProxyOriginSecretInjection(t *testing.T) {
 // Static guards complement scripts/test-cloudflare-proxy.py, which exercises
 // the actual Caddy routing with a native binary. Neither deploys Docker/OCI.
 func TestCloudflareDeploymentContract(t *testing.T) {
+	t.Parallel()
 	read := func(path string) string {
 		t.Helper()
 		data, err := os.ReadFile("../../" + path)
@@ -178,6 +179,7 @@ func TestCloudflareDeploymentContract(t *testing.T) {
 }
 
 func TestCloudflareHostDeploymentContract(t *testing.T) {
+	t.Parallel()
 	read := func(path string) string {
 		t.Helper()
 		data, err := os.ReadFile("../../" + path)
@@ -248,6 +250,7 @@ func TestCloudflareHostDeploymentContract(t *testing.T) {
 }
 
 func TestProdAndMediaDeploymentContract(t *testing.T) {
+	t.Parallel()
 	read := func(path string) string {
 		t.Helper()
 		data, err := os.ReadFile("../../" + path)
@@ -300,6 +303,7 @@ func TestProdAndMediaDeploymentContract(t *testing.T) {
 }
 
 func TestVerifyCDNRetryAndCacheControlParsing(t *testing.T) {
+	t.Parallel()
 	for _, tool := range []string{"bash", "python3"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s unavailable", tool)

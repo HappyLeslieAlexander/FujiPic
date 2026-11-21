@@ -6,6 +6,7 @@ import (
 )
 
 func TestCapacityRejectsExcessivePrecisionAndUnderflowExponents(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []string{"1e-100000", "0e-100000", "0." + strings.Repeat("0", 1000) + "1"} {
 		if _, err := parseCapacityGiB(raw); err == nil {
 			t.Errorf("unbounded numeric input accepted: %.40s", raw)
@@ -14,6 +15,7 @@ func TestCapacityRejectsExcessivePrecisionAndUnderflowExponents(t *testing.T) {
 }
 
 func TestParseCapacityGiB(t *testing.T) {
+	t.Parallel()
 	cases := map[string]int64{
 		"":      0,
 		"0":     0,
@@ -46,6 +48,7 @@ func TestParseCapacityGiB(t *testing.T) {
 // particular, tiny positive capacities must not render as "0.000", which the
 // form would then save as unlimited.
 func TestCapacityGiBRoundTrip(t *testing.T) {
+	t.Parallel()
 	const maxBytes = int64(1_000_000_000) << 30
 	for _, want := range []int64{
 		0, 1, 512, 1 << 20, 1073741, 1 << 30, (1 << 30) + 1, 123456789,
@@ -72,6 +75,7 @@ func TestCapacityGiBRoundTrip(t *testing.T) {
 // may be any positive byte count, so formatting it as integer MiB used to
 // shrink the quota silently when an admin saved the form unchanged.
 func TestQuotaMiBRoundTrip(t *testing.T) {
+	t.Parallel()
 	const maxBytes = int64(1<<20) << 20
 	for _, want := range []int64{
 		1 << 20, (1 << 20) + 1, 1500000, 1 << 30, 123456789,
@@ -91,6 +95,7 @@ func TestQuotaMiBRoundTrip(t *testing.T) {
 }
 
 func TestQuotaPercentDoesNotOverflow(t *testing.T) {
+	t.Parallel()
 	const maxInt64 = int64(^uint64(0) >> 1)
 	if got := quotaPercent(maxInt64, maxInt64); got != 100 {
 		t.Fatalf("quotaPercent(max, max) = %d, want 100", got)

@@ -71,6 +71,9 @@ func TestAdminInviteDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET %s status=%d, want 405", path, resp.StatusCode)
+	}
 	if err := env.store.ValidateInvite(ctx, code); err != nil {
 		t.Fatalf("GET request changed invitation: %v", err)
 	}
@@ -111,8 +114,8 @@ func TestAdminInviteDelete(t *testing.T) {
 	}
 	body, err = io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if err != nil || !strings.Contains(string(body), "邀请码无效") {
-		t.Fatal("deleted invitation not rejected by registration")
+	if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "邀请码无效") {
+		t.Fatalf("deleted invitation not rejected by registration: status=%d err=%v", resp.StatusCode, err)
 	}
 	if _, err := env.store.UserByEmail(ctx, "rejected@example.test"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("deleted invitation created a user: %v", err)
@@ -171,6 +174,7 @@ func TestAdminInviteLimitsAndAuditClear(t *testing.T) {
 	env := newTestEnv(t, nil)
 	_, client := adminSession(t, env)
 	csrf := env.csrf(t, client)
+	noRedir := noRedirectClient(client)
 	for _, tc := range []struct {
 		raw       string
 		unlimited bool
@@ -180,22 +184,27 @@ func TestAdminInviteLimitsAndAuditClear(t *testing.T) {
 		if tc.unlimited {
 			form.Set("unlimited", "1")
 		}
-		resp, err := client.PostForm(env.ts.URL+"/admin/invites", form)
+		resp, err := noRedir.PostForm(env.ts.URL+"/admin/invites", form)
 		if err != nil {
 			t.Fatal(err)
 		}
+		body := readBody(t, resp.Body)
 		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Location") != "" || !strings.Contains(body, "新邀请码") {
+			t.Fatalf("create invite status=%d loc=%q", resp.StatusCode, resp.Header.Get("Location"))
+		}
 		var n int
 		if err := env.db.QueryRow(`SELECT count(*) FROM invites WHERE max_uses=?`, tc.want).Scan(&n); err != nil || n != 1 {
 			t.Fatalf("invite limit=%d count=%d err=%v", tc.want, n, err)
 		}
 	}
 	for _, raw := range []string{"-1", "0", "1.5", "1000001"} {
-		r, err := client.PostForm(env.ts.URL+"/admin/invites", url.Values{"csrf": {csrf}, "max_uses": {raw}})
+		r, err := noRedir.PostForm(env.ts.URL+"/admin/invites", url.Values{"csrf": {csrf}, "max_uses": {raw}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		r.Body.Close()
+		assertFlashRedirect(t, r, "/admin", "使用次数需在 1 到 1000000 之间，或选择无限次。")
 	}
 	var n int
 	if err := env.db.QueryRow(`SELECT count(*) FROM invites`).Scan(&n); err != nil || n != 3 {
@@ -220,11 +229,12 @@ func TestAdminInviteLimitsAndAuditClear(t *testing.T) {
 	if err != nil || len(logs) == 0 {
 		t.Fatal("unauthorized request cleared audit")
 	}
-	resp, err := client.PostForm(env.ts.URL+"/admin/audit/clear", url.Values{"csrf": {csrf}})
+	resp, err := noRedir.PostForm(env.ts.URL+"/admin/audit/clear", url.Values{"csrf": {csrf}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
+	assertFlashRedirect(t, resp, "/admin", "审计日志已清空。")
 	logs, err = env.store.ListAudit(context.Background(), 100)
 	if err != nil || len(logs) != 1 || logs[0].Action != "admin.audit_clear" || logs[0].ActorID == nil {
 		t.Fatal("clear failed")
@@ -258,23 +268,23 @@ func TestImageAliasLinksReadsAndPurge(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		body, _ := io.ReadAll(r.Body)
+		body := readBody(t, r.Body)
 		r.Body.Close()
-		if !strings.Contains(string(body), alias+path) {
-			t.Fatalf("API omitted alternate URL: %s", endpoint)
+		if r.StatusCode != http.StatusOK || !strings.Contains(body, alias+path) {
+			t.Fatalf("API omitted alternate URL: %s status=%d", endpoint, r.StatusCode)
 		}
 	}
 	r, err := env.client.Get(env.ts.URL + "/dashboard")
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(r.Body)
+	body := readBody(t, r.Body)
 	r.Body.Close()
-	if !strings.Contains(string(body), `data-copy="`+alias+path+`"`) {
-		t.Fatal("gallery lacks alternate URL")
+	if r.StatusCode != http.StatusOK || !strings.Contains(body, `data-copy="`+alias+path+`"`) {
+		t.Fatalf("gallery lacks alternate URL: status=%d", r.StatusCode)
 	}
 	for _, method := range []string{"GET", "HEAD"} {
-		req, _ := http.NewRequest(method, env.ts.URL+path, nil)
+		req := mustNewRequest(t, method, env.ts.URL+path, nil)
 		req.Host = "alt.example.test"
 		req.Header.Set("Cookie", "irrelevant=1")
 		req.Header.Set("Authorization", "Bearer invalid")
@@ -288,7 +298,7 @@ func TestImageAliasLinksReadsAndPurge(t *testing.T) {
 		}
 	}
 	for _, endpoint := range []string{"/login", "/admin", "/api/v1/me"} {
-		req, _ := http.NewRequest("GET", env.ts.URL+endpoint, nil)
+		req := mustNewRequest(t, "GET", env.ts.URL+endpoint, nil)
 		req.Host = "alt.example.test"
 		r, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -299,19 +309,19 @@ func TestImageAliasLinksReadsAndPurge(t *testing.T) {
 			t.Fatal("alias exposed website")
 		}
 	}
-	rangeReq, _ := http.NewRequest("GET", env.ts.URL+path, nil)
+	rangeReq := mustNewRequest(t, "GET", env.ts.URL+path, nil)
 	rangeReq.Host = "alt.example.test"
 	rangeReq.Header.Set("Range", "bytes=0-3")
 	rangeResp, err := http.DefaultClient.Do(rangeReq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rangeBody, _ := io.ReadAll(rangeResp.Body)
+	rangeBody := readBody(t, rangeResp.Body)
 	rangeResp.Body.Close()
 	if rangeResp.StatusCode != 206 || len(rangeBody) != 4 {
 		t.Fatal("alias Range failed")
 	}
-	req, _ := http.NewRequest("POST", env.ts.URL+path, nil)
+	req := mustNewRequest(t, "POST", env.ts.URL+path, nil)
 	req.Host = "alt.example.test"
 	r, err = http.DefaultClient.Do(req)
 	if err != nil {
@@ -322,7 +332,7 @@ func TestImageAliasLinksReadsAndPurge(t *testing.T) {
 		t.Fatal("alias accepted write")
 	}
 	// URLs must never be derived from a forged request host.
-	req, _ = http.NewRequest("GET", env.ts.URL+"/api/v1/images/"+img.ID, nil)
+	req = mustNewRequest(t, "GET", env.ts.URL+"/api/v1/images/"+img.ID, nil)
 	req.Host = "untrusted.example.test"
 	for _, cookie := range env.client.Jar.Cookies(req.URL) {
 		req.AddCookie(cookie)
@@ -335,10 +345,11 @@ func TestImageAliasLinksReadsAndPurge(t *testing.T) {
 		URL           string
 		AlternateURLs []string `json:"alternate_urls"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&detail); err != nil {
-		t.Fatal(err)
-	}
+	err = json.NewDecoder(r.Body).Decode(&detail)
 	r.Body.Close()
+	if r.StatusCode != http.StatusOK || err != nil {
+		t.Fatalf("detail status=%d err=%v", r.StatusCode, err)
+	}
 	if detail.URL != img.URL || len(detail.AlternateURLs) != 1 || detail.AlternateURLs[0] != alias+path {
 		t.Fatal("host influenced generated URL")
 	}
@@ -347,7 +358,11 @@ func TestImageAliasLinksReadsAndPurge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	delBody := readBody(t, r.Body)
 	r.Body.Close()
+	if r.StatusCode != http.StatusOK || r.Request.URL.Path != "/admin/images" || !strings.Contains(delBody, "图片已删除，CDN 缓存清除已排队。") {
+		t.Fatalf("admin delete status=%d path=%s", r.StatusCode, r.Request.URL.Path)
+	}
 	rows, err := env.db.Query(`SELECT url FROM cdn_purges ORDER BY url`)
 	if err != nil {
 		t.Fatal(err)
@@ -364,7 +379,7 @@ func TestImageAliasLinksReadsAndPurge(t *testing.T) {
 	if len(urls) != 2 || !urls[img.URL] || !urls[alias+path] {
 		t.Fatalf("purge missing domain: %v", urls)
 	}
-	req, _ = http.NewRequest("GET", env.ts.URL+path, nil)
+	req = mustNewRequest(t, "GET", env.ts.URL+path, nil)
 	req.Host = "alt.example.test"
 	r, err = http.DefaultClient.Do(req)
 	if err != nil {

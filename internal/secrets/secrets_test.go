@@ -30,8 +30,18 @@ func TestRoundTripAndAADBinding(t *testing.T) {
 	if _, err := c.Decrypt(encoded, "bkt_2"); err == nil {
 		t.Fatal("ciphertext accepted with a different AAD")
 	}
-	if _, err := c.Decrypt(encoded[:len(encoded)-2]+"AA", "bkt_1"); err == nil {
-		t.Fatal("tampered ciphertext accepted")
+	flipChar := func(b byte) byte {
+		if b == 'A' {
+			return 'B'
+		}
+		return 'A'
+	}
+	for _, pos := range []int{0, len(encoded) - 2} {
+		tampered := []byte(encoded)
+		tampered[pos] = flipChar(tampered[pos])
+		if _, err := c.Decrypt(string(tampered), "bkt_1"); err == nil {
+			t.Fatalf("tampered ciphertext at pos %d accepted", pos)
+		}
 	}
 }
 

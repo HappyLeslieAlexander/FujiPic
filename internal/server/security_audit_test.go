@@ -14,6 +14,7 @@ import (
 )
 
 func TestUploadIsolationAndEarlyOriginRejection(t *testing.T) {
+	t.Parallel()
 	s := &Server{cfg: &config.Config{TmpDir: t.TempDir(), MaxUploadBytes: 1 << 20, AppBaseURL: "https://app.test"}, uploadSlots: make(chan struct{}, 8), limiter: newLimiter()}
 	release1, ok := s.acquireUserUpload(httptest.NewRecorder(), "a")
 	if !ok {
@@ -56,6 +57,7 @@ func TestUploadIsolationAndEarlyOriginRejection(t *testing.T) {
 }
 
 func TestMutationLimitsSharedAcrossTokenSurfaces(t *testing.T) {
+	t.Parallel()
 	s := &Server{limiter: newLimiter()}
 	called := 0
 	h := s.withRequestLimits(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called++; w.WriteHeader(204) }))
@@ -68,6 +70,9 @@ func TestMutationLimitsSharedAcrossTokenSurfaces(t *testing.T) {
 		r = r.WithContext(context.WithValue(r.Context(), ctxAuth, &authInfo{User: &model.User{ID: "a"}}))
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
+		if i < 30 && w.Code != http.StatusNoContent {
+			t.Fatalf("attempt %d: code=%d want=204", i, w.Code)
+		}
 		if i == 30 && w.Code != 429 {
 			t.Fatal(w.Code)
 		}
@@ -78,6 +83,7 @@ func TestMutationLimitsSharedAcrossTokenSurfaces(t *testing.T) {
 }
 
 func TestDuplicateCookiesAndIPv6Budget(t *testing.T) {
+	t.Parallel()
 	r := httptest.NewRequest("POST", "/", nil)
 	r.Header.Set("Cookie", "fujipic_csrf=one; fujipic_csrf=two")
 	r.Header.Set("X-CSRF-Token", "one")
@@ -97,6 +103,7 @@ func TestDuplicateCookiesAndIPv6Budget(t *testing.T) {
 }
 
 func TestMarkdownRejectsRawHTMLSyntax(t *testing.T) {
+	t.Parallel()
 	md := markdownFor("<img src=x onerror=alert(1)> & `x` [a].png", "https://img.test/x.png")
 	if strings.Contains(md, "<") || !strings.Contains(md, "&lt;img") || !strings.Contains(md, "&amp;") || !strings.Contains(md, "\\`") {
 		t.Fatal(md)
@@ -104,6 +111,7 @@ func TestMarkdownRejectsRawHTMLSyntax(t *testing.T) {
 }
 
 func TestMultipartCSRFPreflightIsBoundedAndReplayable(t *testing.T) {
+	t.Parallel()
 	for _, valid := range []bool{true, false} {
 		var body bytes.Buffer
 		mw := multipart.NewWriter(&body)

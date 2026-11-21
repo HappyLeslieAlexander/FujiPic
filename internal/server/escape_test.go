@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,25 +19,67 @@ import (
 // These helpers consume user-controlled filenames, so their outputs must be
 // safe in every sink: html/template, hand-built Markdown, JSON.
 func TestLimiterCleansExpiredEntriesPeriodically(t *testing.T) {
+	t.Parallel()
 	l := newLimiter()
-	if !l.allow("login:fresh", 1, time.Minute) {
-		t.Fatal("fresh key should be allowed")
+	if !l.allow("login:expired", 1, time.Minute) {
+		t.Fatal("expired seed key should be allowed")
 	}
-	if l.allow("login:fresh", 1, time.Minute) {
-		t.Fatal("budget bypassed")
+	if !l.allow("login:live", 1, time.Minute) {
+		t.Fatal("live seed key should be allowed")
 	}
-	for _, family := range l.families {
-		for key, entry := range family.entries {
-			entry.reset = time.Now().Add(-time.Minute)
-			family.entries[key] = entry
-		}
+
+	now := time.Now()
+	familyKey := fmt.Sprintf("login/1/%d", time.Minute)
+	expiredFP := sha256.Sum256([]byte("login:expired"))
+	liveFP := sha256.Sum256([]byte("login:live"))
+	triggerFP := sha256.Sum256([]byte("login:trigger"))
+
+	l.mu.Lock()
+	f := l.families[familyKey]
+	if f == nil || len(f.entries) != 2 || len(f.entries) >= maxLimitKeys {
+		l.mu.Unlock()
+		t.Fatalf("unexpected seeded family state: %+v", f)
 	}
-	if !l.allow("login:fresh", 1, time.Minute) {
-		t.Fatal("expired bucket not reset")
+	expiredEntry := f.entries[expiredFP]
+	expiredEntry.reset = now.Add(-time.Second)
+	f.entries[expiredFP] = expiredEntry
+	f.nextCleanup = now.Add(-time.Second)
+	l.mu.Unlock()
+
+	if !l.allow("login:trigger", 1, time.Minute) {
+		t.Fatal("trigger key should be allowed")
+	}
+
+	l.mu.Lock()
+	_, expiredExists := f.entries[expiredFP]
+	liveEntry, liveExists := f.entries[liveFP]
+	_, triggerExists := f.entries[triggerFP]
+	entryCount := len(f.entries)
+	nextCleanup := f.nextCleanup
+	l.mu.Unlock()
+
+	if expiredExists {
+		t.Fatal("periodic sweep did not remove expired entry")
+	}
+	if !liveExists || liveEntry.count != 1 {
+		t.Fatalf("live entry corrupted: exists=%v entry=%+v", liveExists, liveEntry)
+	}
+	if !triggerExists || entryCount != 2 {
+		t.Fatalf("unexpected entries after sweep: triggerExists=%v count=%d", triggerExists, entryCount)
+	}
+	if !nextCleanup.After(now) {
+		t.Fatalf("nextCleanup %v was not rescheduled past %v", nextCleanup, now)
+	}
+	if l.allow("login:live", 1, time.Minute) {
+		t.Fatal("live key budget was bypassed")
+	}
+	if !l.allow("login:expired", 1, time.Minute) {
+		t.Fatal("re-admitted expired key should be allowed")
 	}
 }
 
 func TestClientIPTrustedProxy(t *testing.T) {
+	t.Parallel()
 	s := &Server{cfg: &config.Config{
 		TrustProxy:        true,
 		TrustedProxyCIDRs: []string{"127.0.0.0/8"},
@@ -59,6 +102,7 @@ func TestClientIPTrustedProxy(t *testing.T) {
 }
 
 func TestClientIPIgnoresSpoofedForwardedChain(t *testing.T) {
+	t.Parallel()
 	s := &Server{cfg: &config.Config{
 		TrustProxy:        true,
 		TrustedProxyCIDRs: []string{"127.0.0.0/8", "10.0.0.0/8"},
@@ -135,6 +179,7 @@ func TestClientIPIgnoresSpoofedForwardedChain(t *testing.T) {
 }
 
 func TestTruncatePreservesUTF8(t *testing.T) {
+	t.Parallel()
 	got := truncate(strings.Repeat("汉字", 100), 80)
 	if utf8.RuneCountInString(got) != 80 || !utf8.ValidString(got) {
 		t.Fatalf("truncated Unicode output is damaged: count=%d valid=%v", utf8.RuneCountInString(got), utf8.ValidString(got))
@@ -142,6 +187,7 @@ func TestTruncatePreservesUTF8(t *testing.T) {
 }
 
 func TestDisplayNameStripsControlChars(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"cat.png":      "cat.png",
 		"a\nb\rc.png":  "abc.png",
@@ -165,6 +211,7 @@ func TestDisplayNameStripsControlChars(t *testing.T) {
 }
 
 func TestMarkdownForEscapes(t *testing.T) {
+	t.Parallel()
 	url := "https://img.example.com/i/x.png"
 	md := markdownFor("a]b[c.png", url)
 	if !strings.Contains(md, `a\]b\[c.png`) {
@@ -184,6 +231,7 @@ func TestMarkdownForEscapes(t *testing.T) {
 }
 
 func TestHTMLForEscapes(t *testing.T) {
+	t.Parallel()
 	url := "https://img.example.com/i/x.png"
 	html := htmlFor(`<script>alert("x")</script>.png`, url)
 	if strings.Contains(html, "<script>") {
@@ -200,6 +248,7 @@ func TestHTMLForEscapes(t *testing.T) {
 }
 
 func TestValidOriginNormalizesDefaultPorts(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		base   string
 		origin string
@@ -230,6 +279,7 @@ func TestValidOriginNormalizesDefaultPorts(t *testing.T) {
 }
 
 func TestNotModifiedHonorsIfNoneMatchPrecedence(t *testing.T) {
+	t.Parallel()
 	lastModified := time.Unix(1_700_000_000, 0).UTC()
 	obj := &storage.Object{ETag: `"abc"`, LastModified: lastModified}
 	since := lastModified.Add(time.Hour).Format(http.TimeFormat)
@@ -272,6 +322,7 @@ func TestNotModifiedHonorsIfNoneMatchPrecedence(t *testing.T) {
 }
 
 func TestWriteObjectHeadersAddsContentRangeForUnsatisfiableRange(t *testing.T) {
+	t.Parallel()
 	h := make(http.Header)
 	writeObjectHeaders(h, &storage.Object{StatusCode: http.StatusRequestedRangeNotSatisfiable}, "image/png", 123)
 	if got := h.Get("Content-Range"); got != "bytes */123" {
@@ -293,6 +344,7 @@ func TestWriteObjectHeadersAddsContentRangeForUnsatisfiableRange(t *testing.T) {
 }
 
 func TestStatusWriterKeepsFirstStatus(t *testing.T) {
+	t.Parallel()
 	rec := httptest.NewRecorder()
 	w := &statusWriter{ResponseWriter: rec, status: http.StatusOK}
 	w.WriteHeader(http.StatusCreated)
@@ -316,6 +368,7 @@ func TestStatusWriterKeepsFirstStatus(t *testing.T) {
 }
 
 func TestWriteUploadErrorMapsMaxBytesError(t *testing.T) {
+	t.Parallel()
 	s := &Server{
 		cfg: &config.Config{MaxUploadBytes: 123},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),

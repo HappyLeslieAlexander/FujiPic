@@ -9,6 +9,7 @@ import (
 )
 
 func TestImageAliasHostSpellings(t *testing.T) {
+	t.Parallel()
 	s := &Server{cfg: &config.Config{PublicBaseAliases: []string{"https://alt.example.test"}}}
 	h := s.withImageAlias(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Set-Cookie", "session=refreshed")

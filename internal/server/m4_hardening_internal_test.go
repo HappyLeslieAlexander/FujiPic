@@ -25,6 +25,7 @@ import (
 )
 
 func TestLimiterSweepsExpiredEntriesWhenTableFullWithoutResettingLiveBudgets(t *testing.T) {
+	t.Parallel()
 	l := newLimiter()
 	now := time.Now()
 	const half = maxLimitKeys / 2
@@ -79,6 +80,7 @@ func TestLimiterSweepsExpiredEntriesWhenTableFullWithoutResettingLiveBudgets(t *
 }
 
 func TestLimiterFullTableSweepConcurrentRace(t *testing.T) {
+	t.Parallel()
 	l := newLimiter()
 	for i := 0; i < maxLimitKeys; i++ {
 		if !l.allow(fmt.Sprintf("login:init-%d", i), 1, 20*time.Millisecond) {
@@ -120,6 +122,7 @@ type mockHealthStore struct {
 func (m *mockHealthStore) Health(ctx context.Context) error { return m.fn(ctx) }
 
 func TestReadyzDecouplesClientCancellationAndDoesNotCacheCanceled(t *testing.T) {
+	t.Parallel()
 	database, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -182,6 +185,7 @@ func TestReadyzDecouplesClientCancellationAndDoesNotCacheCanceled(t *testing.T) 
 }
 
 func TestReadyzConcurrentCanceledRequestsRace(t *testing.T) {
+	t.Parallel()
 	database, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -231,6 +235,7 @@ func TestReadyzConcurrentCanceledRequestsRace(t *testing.T) {
 }
 
 func TestWithRequestIDSanitization(t *testing.T) {
+	t.Parallel()
 	s := &Server{}
 	maxValid := strings.Repeat("a", 128)
 	for _, valid := range []string{"req_123.abc-XYZ", "A", maxValid} {
@@ -267,6 +272,7 @@ func TestWithRequestIDSanitization(t *testing.T) {
 }
 
 func TestUploadAdmissionErrorFormats(t *testing.T) {
+	t.Parallel()
 	s := &Server{
 		cfg:         &config.Config{TmpDir: t.TempDir(), MaxUploadBytes: 1 << 20},
 		uploadSlots: make(chan struct{}, 2),

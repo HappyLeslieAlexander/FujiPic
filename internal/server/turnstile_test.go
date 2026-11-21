@@ -142,13 +142,16 @@ func TestTurnstileRenderingAndCSP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			body, _ := io.ReadAll(r.Body)
+			body := readBody(t, r.Body)
 			r.Body.Close()
+			if r.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s status=%d, want 200", path, r.StatusCode)
+			}
 			want := enabled && path != "/healthz"
-			if strings.Contains(string(body), "challenges.cloudflare.com") != want || strings.Contains(r.Header.Get("Content-Security-Policy"), "https://challenges.cloudflare.com") != want {
+			if strings.Contains(body, "challenges.cloudflare.com") != want || strings.Contains(r.Header.Get("Content-Security-Policy"), "https://challenges.cloudflare.com") != want {
 				t.Fatalf("widget/CSP mismatch enabled=%v path=%s", enabled, path)
 			}
-			if strings.Contains(string(body), "private-secret") || strings.Contains(r.Header.Get("Content-Security-Policy"), "unsafe-") {
+			if strings.Contains(body, "private-secret") || strings.Contains(r.Header.Get("Content-Security-Policy"), "unsafe-") {
 				t.Fatal("secret exposure or unsafe CSP")
 			}
 		}

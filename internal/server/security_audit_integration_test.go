@@ -2,7 +2,6 @@ package server_test
 
 import (
 	"fujipic/internal/config"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -34,9 +33,21 @@ func TestLoginAttackerCannotLockDifferentNetwork(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		body := readBody(t, resp.Body)
 		resp.Body.Close()
-		if i == 6 && resp.StatusCode != 303 {
-			t.Fatalf("victim locked: %d", resp.StatusCode)
+		switch {
+		case i < 5:
+			if resp.StatusCode != http.StatusOK || !strings.Contains(body, "邮箱或密码不正确。") {
+				t.Fatalf("attempt %d: status=%d body=%s", i, resp.StatusCode, truncate(body, 300))
+			}
+		case i == 5:
+			if resp.StatusCode != http.StatusOK || !strings.Contains(body, "尝试次数过多，请稍后再试。") {
+				t.Fatalf("attempt 5 rate limit missing: status=%d body=%s", resp.StatusCode, truncate(body, 300))
+			}
+		case i == 6:
+			if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/dashboard" {
+				t.Fatalf("victim locked or wrong redirect: status=%d loc=%q", resp.StatusCode, resp.Header.Get("Location"))
+			}
 		}
 	}
 }
@@ -51,10 +62,10 @@ func TestInvalidInviteDoesNotRevealExistingEmail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body := readBody(t, resp.Body)
 	resp.Body.Close()
-	if strings.Contains(string(body), "该邮箱已注册") || !strings.Contains(string(body), "邀请码无效") {
-		t.Fatal(string(body))
+	if resp.StatusCode != http.StatusOK || strings.Contains(body, "该邮箱已注册") || !strings.Contains(body, "邀请码无效") {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
 	}
 }
 

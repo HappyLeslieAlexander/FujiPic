@@ -27,6 +27,9 @@ func TestBatchPostDoesNotBroadenReviewedScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /admin/images = %d, want 200", resp.StatusCode)
+	}
 	if err := env.store.DeleteStorageBucket(ctx, "bkt_unused"); err != nil {
 		t.Fatal(err)
 	}

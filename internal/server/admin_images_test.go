@@ -3,7 +3,6 @@ package server_test
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -41,11 +40,11 @@ func TestAdminImageFiltersAndBatchHTTP(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body)
+		body := readBody(t, resp.Body)
 		if resp.StatusCode != want {
 			t.Fatalf("GET %s: %d %s", path, resp.StatusCode, body)
 		}
-		return string(body)
+		return body
 	}
 	post := func(c *http.Client, values url.Values, want int) string {
 		t.Helper()
@@ -54,11 +53,11 @@ func TestAdminImageFiltersAndBatchHTTP(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body)
+		body := readBody(t, resp.Body)
 		if resp.StatusCode != want {
 			t.Fatalf("POST: %d %s", resp.StatusCode, body)
 		}
-		return string(body)
+		return body
 	}
 	allButton := `name="mode" value="all"`
 	if body := get("/admin/images", 200); strings.Contains(body, allButton) || !strings.Contains(body, `id="admin-match-count">62`) {
@@ -94,8 +93,8 @@ func TestAdminImageFiltersAndBatchHTTP(t *testing.T) {
 	post(client, url.Values{"csrf": {csrf}, "mode": {"selected"}, "bucket": {"unknown"}, "image": {"img_filter_000"}}, 400)
 	// Explicit selections work without filters, and duplicate IDs are deduplicated.
 	post(client, url.Values{"csrf": {csrf}, "mode": {"selected"}, "image": {"img_filter_000", "img_filter_001", "img_filter_001"}}, 200)
-	if n, _ := env.store.CountUserImages(ctx, u.ID); n != 59 {
-		t.Fatalf("selected deletion: %d", n)
+	if n, err := env.store.CountUserImages(ctx, u.ID); err != nil || n != 59 {
+		t.Fatalf("selected deletion: n=%d err=%v", n, err)
 	}
 	// The earlier fingerprint is now stale and must delete nothing.
 	fp := regexp.MustCompile(`name="fingerprint" value="([^"]+)"`).FindStringSubmatch(body)[1]
@@ -103,17 +102,17 @@ func TestAdminImageFiltersAndBatchHTTP(t *testing.T) {
 	if result := post(client, values, 200); !strings.Contains(result, "筛选结果已变化") {
 		t.Fatal("stale selection not explained")
 	}
-	if n, _ := env.store.CountUserImages(ctx, u.ID); n != 59 {
-		t.Fatal("stale selection deleted images")
+	if n, err := env.store.CountUserImages(ctx, u.ID); err != nil || n != 59 {
+		t.Fatalf("stale selection deleted images: n=%d err=%v", n, err)
 	}
 	body = get("/admin/images?user="+u.ID, 200)
 	values.Set("fingerprint", regexp.MustCompile(`name="fingerprint" value="([^"]+)"`).FindStringSubmatch(body)[1])
 	post(client, values, 200)
-	if n, _ := env.store.CountUserImages(ctx, u.ID); n != 0 {
-		t.Fatal("filtered deletion incomplete")
+	if n, err := env.store.CountUserImages(ctx, u.ID); err != nil || n != 0 {
+		t.Fatalf("filtered deletion incomplete: n=%d err=%v", n, err)
 	}
-	if n, _ := env.store.CountUserImages(ctx, admin.ID); n != 1 {
-		t.Fatal("deleted outside filter")
+	if n, err := env.store.CountUserImages(ctx, admin.ID); err != nil || n != 1 {
+		t.Fatalf("deleted outside filter: n=%d err=%v", n, err)
 	}
 	// Browser role checks still apply to the new route.
 	regular := env.newClient()
@@ -121,10 +120,10 @@ func TestAdminImageFiltersAndBatchHTTP(t *testing.T) {
 	post(regular, url.Values{"csrf": {env.csrf(t, regular)}, "mode": {"selected"}, "image": {"img_filter_061"}}, 403)
 	// Header-based CSRF must still parse the form, and GET never mutates.
 	get("/admin/images/delete", http.StatusMethodNotAllowed)
-	if n, _ := env.store.CountUserImages(ctx, admin.ID); n != 1 {
-		t.Fatal("GET mutated images")
+	if n, err := env.store.CountUserImages(ctx, admin.ID); err != nil || n != 1 {
+		t.Fatalf("GET mutated images: n=%d err=%v", n, err)
 	}
-	req, _ := http.NewRequest("POST", env.ts.URL+"/admin/images/delete", strings.NewReader(url.Values{"mode": {"selected"}, "image": {"img_filter_061"}}.Encode()))
+	req := mustNewRequest(t, "POST", env.ts.URL+"/admin/images/delete", strings.NewReader(url.Values{"mode": {"selected"}, "image": {"img_filter_061"}}.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("X-CSRF-Token", csrf)
 	resp, err := client.Do(req)
@@ -135,7 +134,7 @@ func TestAdminImageFiltersAndBatchHTTP(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("header CSRF: %d", resp.StatusCode)
 	}
-	if n, _ := env.store.CountUserImages(ctx, admin.ID); n != 0 {
-		t.Fatal("header CSRF did not parse selection")
+	if n, err := env.store.CountUserImages(ctx, admin.ID); err != nil || n != 0 {
+		t.Fatalf("header CSRF did not parse selection: n=%d err=%v", n, err)
 	}
 }

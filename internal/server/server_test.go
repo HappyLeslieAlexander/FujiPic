@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -152,8 +153,58 @@ func newTestEnvWithServer(t *testing.T, mutate func(*config.Config), handler slo
 }
 
 func (e *testEnv) newClient() *http.Client {
-	jar, _ := cookiejar.New(nil)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		panic(err)
+	}
 	return &http.Client{Jar: jar, Transport: chineseTransport{}}
+}
+
+func noRedirectClient(c *http.Client) *http.Client {
+	cp := *c
+	cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &cp
+}
+
+func readBody(t *testing.T, r io.Reader) string {
+	t.Helper()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("read response body: %v", err)
+	}
+	return string(b)
+}
+
+func mustNewRequest(t *testing.T, method, rawURL string, body io.Reader) *http.Request {
+	t.Helper()
+	req, err := http.NewRequest(method, rawURL, body)
+	if err != nil {
+		t.Fatalf("new request %s %s: %v", method, rawURL, err)
+	}
+	return req
+}
+
+func assertFlashRedirect(t *testing.T, resp *http.Response, wantLocation, wantFlash string) {
+	t.Helper()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("redirect status = %d, want 303", resp.StatusCode)
+	}
+	if gotLoc := resp.Header.Get("Location"); gotLoc != wantLocation {
+		t.Fatalf("Location = %q, want %q", gotLoc, wantLocation)
+	}
+	for _, c := range resp.Cookies() {
+		if c.Name == "fujipic_flash" {
+			raw, err := base64.RawURLEncoding.DecodeString(c.Value)
+			if err != nil {
+				t.Fatalf("decode flash cookie %q: %v", c.Value, err)
+			}
+			if string(raw) != wantFlash {
+				t.Fatalf("flash = %q, want %q", string(raw), wantFlash)
+			}
+			return
+		}
+	}
+	t.Fatalf("missing fujipic_flash cookie (want %q)", wantFlash)
 }
 
 func (e *testEnv) csrf(t *testing.T, c *http.Client) string {
@@ -163,7 +214,13 @@ func (e *testEnv) csrf(t *testing.T, c *http.Client) string {
 		t.Fatalf("get login: %v", err)
 	}
 	resp.Body.Close()
-	u, _ := url.Parse(e.ts.URL)
+	if resp.StatusCode != http.StatusOK && (resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/dashboard") {
+		t.Fatalf("get login status = %d loc = %q, want 200 or 303 /dashboard", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	u, err := url.Parse(e.ts.URL)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
 	for _, cookie := range c.Jar.Cookies(u) {
 		if cookie.Name == "fujipic_csrf" {
 			return cookie.Value
@@ -234,8 +291,10 @@ func (e *testEnv) upload(t *testing.T, c *http.Client, data []byte, filename, cs
 	if _, err := part.Write(data); err != nil {
 		t.Fatal(err)
 	}
-	mw.Close()
-	req, _ := http.NewRequest(http.MethodPost, e.ts.URL+"/api/v1/upload", &buf)
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := mustNewRequest(t, http.MethodPost, e.ts.URL+"/api/v1/upload", &buf)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	if csrf != "" {
 		req.Header.Set("X-CSRF-Token", csrf)
@@ -248,8 +307,13 @@ func (e *testEnv) upload(t *testing.T, c *http.Client, data []byte, filename, cs
 		t.Fatalf("upload: %v", err)
 	}
 	defer resp.Body.Close()
+	raw := readBody(t, resp.Body)
 	var out uploadResult
-	_ = json.NewDecoder(resp.Body).Decode(&out)
+	if resp.StatusCode < 300 {
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			t.Fatalf("decode upload result: %v (%s)", err, raw)
+		}
+	}
 	return resp, out
 }
 
@@ -360,14 +424,17 @@ func TestRegisterUploadReadDelete(t *testing.T) {
 			ID string `json:"id"`
 		} `json:"items"`
 	}
-	_ = json.NewDecoder(listResp.Body).Decode(&list)
+	err = json.NewDecoder(listResp.Body).Decode(&list)
 	listResp.Body.Close()
+	if listResp.StatusCode != http.StatusOK || err != nil {
+		t.Fatalf("list status=%d err=%v", listResp.StatusCode, err)
+	}
 	if len(list.Items) != 1 || list.Items[0].ID != up.ID {
 		t.Fatalf("list = %+v", list)
 	}
 
 	// Delete, then the CDN origin returns 404.
-	delReq, _ := http.NewRequest(http.MethodDelete, env.ts.URL+"/api/v1/images/"+up.ID, nil)
+	delReq := mustNewRequest(t, http.MethodDelete, env.ts.URL+"/api/v1/images/"+up.ID, nil)
 	delReq.Header.Set("X-CSRF-Token", csrf)
 	delResp, err := env.client.Do(delReq)
 	if err != nil {
@@ -377,7 +444,10 @@ func TestRegisterUploadReadDelete(t *testing.T) {
 	if delResp.StatusCode != http.StatusNoContent {
 		t.Fatalf("delete status = %d", delResp.StatusCode)
 	}
-	after, _ := http.Get(up.URL)
+	after, err := http.Get(up.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 	after.Body.Close()
 	if after.StatusCode != http.StatusNotFound {
 		t.Fatalf("deleted image status = %d, want 404", after.StatusCode)
@@ -387,9 +457,12 @@ func TestRegisterUploadReadDelete(t *testing.T) {
 	}
 
 	// Idempotent delete.
-	delReq2, _ := http.NewRequest(http.MethodDelete, env.ts.URL+"/api/v1/images/"+up.ID, nil)
+	delReq2 := mustNewRequest(t, http.MethodDelete, env.ts.URL+"/api/v1/images/"+up.ID, nil)
 	delReq2.Header.Set("X-CSRF-Token", csrf)
-	delResp2, _ := env.client.Do(delReq2)
+	delResp2, err := env.client.Do(delReq2)
+	if err != nil {
+		t.Fatal(err)
+	}
 	delResp2.Body.Close()
 	if delResp2.StatusCode != http.StatusNoContent {
 		t.Fatalf("repeat delete status = %d", delResp2.StatusCode)
@@ -432,8 +505,11 @@ func TestCSRFAndTokenScopes(t *testing.T) {
 		Token string `json:"token"`
 		ID    string `json:"id"`
 	}
-	_ = json.NewDecoder(tokResp.Body).Decode(&tokenBody)
+	err = json.NewDecoder(tokResp.Body).Decode(&tokenBody)
 	tokResp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if tokResp.StatusCode != http.StatusCreated || !strings.HasPrefix(tokenBody.Token, "fp_") {
 		t.Fatalf("create token status=%d body=%+v", tokResp.StatusCode, tokenBody)
 	}
@@ -445,7 +521,7 @@ func TestCSRFAndTokenScopes(t *testing.T) {
 	}
 
 	// RFC 7235 auth schemes are case-insensitive; clients send "bearer" too.
-	lowerReq, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/me", nil)
+	lowerReq := mustNewRequest(t, http.MethodGet, env.ts.URL+"/api/v1/me", nil)
 	lowerReq.Header.Set("Authorization", "bearer "+tokenBody.Token)
 	lowerResp, err := http.DefaultClient.Do(lowerReq)
 	if err != nil {
@@ -459,7 +535,7 @@ func TestCSRFAndTokenScopes(t *testing.T) {
 	// RFC 7235 allows tabs or repeated spaces as optional whitespace between
 	// the auth-scheme and the credentials.
 	for _, header := range []string{"Bearer\t" + tokenBody.Token, "Bearer  " + tokenBody.Token} {
-		wsReq, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/me", nil)
+		wsReq := mustNewRequest(t, http.MethodGet, env.ts.URL+"/api/v1/me", nil)
 		wsReq.Header.Set("Authorization", header)
 		wsResp, err := http.DefaultClient.Do(wsReq)
 		if err != nil {
@@ -472,25 +548,34 @@ func TestCSRFAndTokenScopes(t *testing.T) {
 	}
 
 	// Delete is not in the scope.
-	delReq, _ := http.NewRequest(http.MethodDelete, env.ts.URL+"/api/v1/images/"+up.ID, nil)
+	delReq := mustNewRequest(t, http.MethodDelete, env.ts.URL+"/api/v1/images/"+up.ID, nil)
 	delReq.Header.Set("Authorization", "Bearer "+tokenBody.Token)
-	delResp, _ := http.DefaultClient.Do(delReq)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
 	delResp.Body.Close()
 	if delResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("delete with upload/read token = %d, want 403", delResp.StatusCode)
 	}
 
 	// Revoking the token makes it unusable.
-	delTok, _ := http.NewRequest(http.MethodDelete, env.ts.URL+"/api/v1/tokens/"+tokenBody.ID, nil)
+	delTok := mustNewRequest(t, http.MethodDelete, env.ts.URL+"/api/v1/tokens/"+tokenBody.ID, nil)
 	delTok.Header.Set("X-CSRF-Token", csrf)
-	delTokResp, _ := env.client.Do(delTok)
+	delTokResp, err := env.client.Do(delTok)
+	if err != nil {
+		t.Fatal(err)
+	}
 	delTokResp.Body.Close()
 	if delTokResp.StatusCode != http.StatusNoContent {
 		t.Fatalf("revoke token status = %d", delTokResp.StatusCode)
 	}
-	meReq, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/me", nil)
+	meReq := mustNewRequest(t, http.MethodGet, env.ts.URL+"/api/v1/me", nil)
 	meReq.Header.Set("Authorization", "Bearer "+tokenBody.Token)
-	meResp, _ := http.DefaultClient.Do(meReq)
+	meResp, err := http.DefaultClient.Do(meReq)
+	if err != nil {
+		t.Fatal(err)
+	}
 	meResp.Body.Close()
 	if meResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("revoked token status = %d, want 401", meResp.StatusCode)
@@ -508,26 +593,38 @@ func TestUserIsolation(t *testing.T) {
 
 	clientB := env.newClient()
 	env.register(t, clientB, "b@example.com", "password123", "")
-	getReq, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/images/"+up.ID, nil)
-	getResp, _ := clientB.Do(getReq)
+	getReq := mustNewRequest(t, http.MethodGet, env.ts.URL+"/api/v1/images/"+up.ID, nil)
+	getResp, err := clientB.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
 	getResp.Body.Close()
 	if getResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("cross-user GET = %d, want 404", getResp.StatusCode)
 	}
 	csrfB := env.csrf(t, clientB)
-	delReq, _ := http.NewRequest(http.MethodDelete, env.ts.URL+"/api/v1/images/"+up.ID, nil)
+	delReq := mustNewRequest(t, http.MethodDelete, env.ts.URL+"/api/v1/images/"+up.ID, nil)
 	delReq.Header.Set("X-CSRF-Token", csrfB)
-	delResp, _ := clientB.Do(delReq)
+	delResp, err := clientB.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
 	delResp.Body.Close()
 	if delResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("cross-user DELETE = %d, want 404", delResp.StatusCode)
 	}
-	listResp, _ := clientB.Get(env.ts.URL + "/api/v1/images")
+	listResp, err := clientB.Get(env.ts.URL + "/api/v1/images")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var list struct {
 		Items []any `json:"items"`
 	}
-	_ = json.NewDecoder(listResp.Body).Decode(&list)
+	err = json.NewDecoder(listResp.Body).Decode(&list)
 	listResp.Body.Close()
+	if listResp.StatusCode != http.StatusOK || err != nil {
+		t.Fatalf("user B list status=%d err=%v", listResp.StatusCode, err)
+	}
 	if len(list.Items) != 0 {
 		t.Fatalf("user B sees %d images", len(list.Items))
 	}
@@ -570,7 +667,10 @@ func TestAdminQuotaBlocksUploadsAtLimit(t *testing.T) {
 		t.Fatalf("new user quota = %d, want 1 GiB", user.QuotaBytes)
 	}
 
-	hash, _ := auth.HashPassword("admin-password-123")
+	hash, err := auth.HashPassword("admin-password-123")
+	if err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().Unix()
 	admin := &model.User{
 		ID: id.New("usr"), Email: "quota-limit-admin@example.com", PasswordHash: hash,
@@ -589,6 +689,9 @@ func TestAdminQuotaBlocksUploadsAtLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	quotaResp.Body.Close()
+	if quotaResp.StatusCode != http.StatusOK || quotaResp.Request.URL.Path != "/admin" {
+		t.Fatalf("quota update status=%d path=%s", quotaResp.StatusCode, quotaResp.Request.URL.Path)
+	}
 	user, err = env.store.UserByID(ctx, user.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -664,10 +767,10 @@ func TestInviteRegistration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body := readBody(t, resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(body), "需要邀请码") {
-		t.Fatalf("missing invite error, body=%s", truncate(string(body), 300))
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "需要邀请码") {
+		t.Fatalf("missing invite error: status=%d body=%s", resp.StatusCode, truncate(body, 300))
 	}
 
 	invite := &model.Invite{Code: "invite-test-1", CreatedAt: time.Now().Unix()}
@@ -679,13 +782,16 @@ func TestInviteRegistration(t *testing.T) {
 	// The invite cannot be reused.
 	client2 := env.newClient()
 	csrf2 := env.csrf(t, client2)
-	resp2, _ := client2.PostForm(env.ts.URL+"/register", url.Values{
+	resp2, err := client2.PostForm(env.ts.URL+"/register", url.Values{
 		"csrf": {csrf2}, "email": {"y@example.com"}, "password": {"password123"}, "invite": {invite.Code},
 	})
-	body2, _ := io.ReadAll(resp2.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2 := readBody(t, resp2.Body)
 	resp2.Body.Close()
-	if !strings.Contains(string(body2), "邀请码无效") {
-		t.Fatalf("reused invite not rejected: %s", truncate(string(body2), 300))
+	if resp2.StatusCode != http.StatusOK || !strings.Contains(body2, "邀请码无效") {
+		t.Fatalf("reused invite not rejected: status=%d body=%s", resp2.StatusCode, truncate(body2, 300))
 	}
 }
 
@@ -738,7 +844,10 @@ func TestOriginSecretAndImageKeyValidation(t *testing.T) {
 
 func TestAdminLastAdminProtection(t *testing.T) {
 	env := newTestEnv(t, nil)
-	hash, _ := auth.HashPassword("admin-password-123")
+	hash, err := auth.HashPassword("admin-password-123")
+	if err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().Unix()
 	admin := &model.User{
 		ID: id.New("usr"), Email: "admin@example.com", PasswordHash: hash,
@@ -755,12 +864,15 @@ func TestAdminLastAdminProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body := readBody(t, resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(body), "不能禁用最后一个管理员") {
-		t.Fatalf("last admin protection missing: %s", truncate(string(body), 300))
+	if resp.StatusCode != http.StatusOK || resp.Request.URL.Path != "/admin" || !strings.Contains(body, "不能禁用最后一个管理员") {
+		t.Fatalf("last admin protection missing: status=%d path=%s body=%s", resp.StatusCode, resp.Request.URL.Path, truncate(body, 300))
 	}
-	user, _ := env.store.UserByID(context.Background(), admin.ID)
+	user, err := env.store.UserByID(context.Background(), admin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if user.Status != "active" {
 		t.Fatalf("admin status = %q, want active", user.Status)
 	}
@@ -781,6 +893,9 @@ func TestCSRFTokenRotatesOnLoginAndClearsOnLogout(t *testing.T) {
 		t.Fatal(err)
 	}
 	registerResp.Body.Close()
+	if registerResp.StatusCode != http.StatusOK || registerResp.Request.URL.Path != "/dashboard" {
+		t.Fatalf("register status=%d path=%s", registerResp.StatusCode, registerResp.Request.URL.Path)
+	}
 
 	u, _ := url.Parse(env.ts.URL)
 	after := ""
@@ -1042,15 +1157,21 @@ func TestSecurityHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /login = %d, want 200", loginResp.StatusCode)
+	}
 	check(loginResp, "GET /login")
 
 	env.register(t, env.client, "sec@example.com", "password123", "")
-	meReq, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/me", nil)
+	meReq := mustNewRequest(t, http.MethodGet, env.ts.URL+"/api/v1/me", nil)
 	meResp, err := env.client.Do(meReq)
 	if err != nil {
 		t.Fatal(err)
 	}
 	meResp.Body.Close()
+	if meResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/me = %d, want 200", meResp.StatusCode)
+	}
 	check(meResp, "GET /api/v1/me")
 
 	// Image origin: nosniff + cross-origin CORP, no restrictive CSP.
@@ -1513,8 +1634,11 @@ func TestAdminCannotReadOthersImages(t *testing.T) {
 	var list struct {
 		Items []any `json:"items"`
 	}
-	_ = json.NewDecoder(listResp.Body).Decode(&list)
+	err = json.NewDecoder(listResp.Body).Decode(&list)
 	listResp.Body.Close()
+	if listResp.StatusCode != http.StatusOK || err != nil {
+		t.Fatalf("admin list status=%d err=%v", listResp.StatusCode, err)
+	}
 	if len(list.Items) != 0 {
 		t.Fatalf("admin list sees %d images", len(list.Items))
 	}
@@ -1780,10 +1904,10 @@ func TestLogSanitization(t *testing.T) {
 	var tokenBody struct {
 		Token string `json:"token"`
 	}
-	_ = json.NewDecoder(tokResp.Body).Decode(&tokenBody)
+	err = json.NewDecoder(tokResp.Body).Decode(&tokenBody)
 	tokResp.Body.Close()
-	if tokenBody.Token == "" {
-		t.Fatal("token creation failed")
+	if tokResp.StatusCode != http.StatusCreated || err != nil || tokenBody.Token == "" {
+		t.Fatalf("token creation failed: status=%d err=%v", tokResp.StatusCode, err)
 	}
 
 	resp, up := env.upload(t, env.newClient(), makePNG(t, 2, 2, false), "x.png", "", tokenBody.Token)
@@ -1801,6 +1925,9 @@ func TestLogSanitization(t *testing.T) {
 		t.Fatal(err)
 	}
 	wrongResp.Body.Close()
+	if wrongResp.StatusCode != http.StatusOK {
+		t.Fatalf("wrong login status = %d, want 200", wrongResp.StatusCode)
+	}
 
 	badBuf := &bytes.Buffer{}
 	mw := multipart.NewWriter(badBuf)
@@ -1859,12 +1986,12 @@ func TestDisabledUserSessionsAndTokensRevoked(t *testing.T) {
 	var tokenBody struct {
 		Token string `json:"token"`
 	}
-	_ = json.NewDecoder(tokResp.Body).Decode(&tokenBody)
+	err = json.NewDecoder(tokResp.Body).Decode(&tokenBody)
 	tokResp.Body.Close()
-	if tokenBody.Token == "" {
-		t.Fatal("token creation failed")
+	if tokResp.StatusCode != http.StatusCreated || err != nil || tokenBody.Token == "" {
+		t.Fatalf("token creation failed: status=%d err=%v", tokResp.StatusCode, err)
 	}
-	meReq, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/me", nil)
+	meReq := mustNewRequest(t, http.MethodGet, env.ts.URL+"/api/v1/me", nil)
 	meReq.Header.Set("Authorization", "Bearer "+tokenBody.Token)
 	meResp, err := env.client.Do(meReq)
 	if err != nil {
@@ -1898,9 +2025,12 @@ func TestDisabledUserSessionsAndTokensRevoked(t *testing.T) {
 		t.Fatal(err)
 	}
 	disResp.Body.Close()
+	if disResp.StatusCode != http.StatusOK || disResp.Request.URL.Path != "/admin" {
+		t.Fatalf("disable user status=%d path=%s", disResp.StatusCode, disResp.Request.URL.Path)
+	}
 
 	// Bearer token is unusable now.
-	revReq, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/me", nil)
+	revReq := mustNewRequest(t, http.MethodGet, env.ts.URL+"/api/v1/me", nil)
 	revReq.Header.Set("Authorization", "Bearer "+tokenBody.Token)
 	revResp, err := env.newClient().Do(revReq)
 	if err != nil {
@@ -1916,10 +2046,10 @@ func TestDisabledUserSessionsAndTokensRevoked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(dashResp.Body)
+	body := readBody(t, dashResp.Body)
 	dashResp.Body.Close()
-	if strings.Contains(string(body), "图库") {
-		t.Fatal("disabled user still reaches the dashboard")
+	if dashResp.StatusCode != http.StatusOK || dashResp.Request.URL.Path != "/login" || strings.Contains(body, "图库") {
+		t.Fatalf("disabled user reached dashboard: status=%d path=%s", dashResp.StatusCode, dashResp.Request.URL.Path)
 	}
 
 	// Even the audit of the action is recorded.
@@ -1947,7 +2077,10 @@ func TestAdminQuotaAndInvite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hash, _ := auth.HashPassword("admin-password-123")
+	hash, err := auth.HashPassword("admin-password-123")
+	if err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().Unix()
 	admin := &model.User{
 		ID: id.New("usr"), Email: "admin3@example.com", PasswordHash: hash,
@@ -1967,6 +2100,9 @@ func TestAdminQuotaAndInvite(t *testing.T) {
 		t.Fatal(err)
 	}
 	quotaResp.Body.Close()
+	if quotaResp.StatusCode != http.StatusOK || quotaResp.Request.URL.Path != "/admin" {
+		t.Fatalf("quota update status=%d path=%s", quotaResp.StatusCode, quotaResp.Request.URL.Path)
+	}
 	got, err := env.store.UserByID(context.Background(), victim.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -2060,7 +2196,10 @@ func TestGalleryPaginationAndQuotaDisplay(t *testing.T) {
 	for cursor, final := "", false; !final; {
 		items, next := page(cursor)
 		for _, it := range items {
-			id, _ := it["id"].(string)
+			id, ok := it["id"].(string)
+			if !ok || id == "" {
+				t.Fatalf("missing image id in item: %+v", it)
+			}
 			if seen[id] {
 				t.Fatalf("id %s seen twice across pages", id)
 			}
@@ -2082,12 +2221,15 @@ func TestGalleryPaginationAndQuotaDisplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dashBody, _ := io.ReadAll(dashResp.Body)
+	dashBody := readBody(t, dashResp.Body)
 	dashResp.Body.Close()
+	if dashResp.StatusCode != http.StatusOK {
+		t.Fatalf("dashboard status = %d, want 200", dashResp.StatusCode)
+	}
 	// Test quota is 10 MiB (DefaultQuotaBytes); totalUsed < 1 KiB.
 	want := fmt.Sprintf("%d B / 10.0 MiB", totalUsed)
-	if !strings.Contains(string(dashBody), want) {
-		t.Fatalf("dashboard missing quota %q; want line containing %q", want, truncate(string(dashBody), 300))
+	if !strings.Contains(dashBody, want) {
+		t.Fatalf("dashboard missing quota %q; want line containing %q", want, truncate(dashBody, 300))
 	}
 }
 
@@ -2099,9 +2241,12 @@ func TestPublicContactFooter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body := readBody(t, resp.Body)
 	resp.Body.Close()
-	if strings.Contains(string(body), "mailto:") {
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /login = %d, want 200", resp.StatusCode)
+	}
+	if strings.Contains(body, "mailto:") {
 		t.Fatal("default login footer must not contain a contact link")
 	}
 
@@ -2110,11 +2255,14 @@ func TestPublicContactFooter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ = io.ReadAll(resp.Body)
+	body = readBody(t, resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(body), `mailto:abuse@example.com`) ||
-		!strings.Contains(string(body), "Report abuse") {
-		t.Fatalf("configured footer missing contact link:\n%s", truncate(string(body), 400))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /login = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(body, `mailto:abuse@example.com`) ||
+		!strings.Contains(body, "Report abuse") {
+		t.Fatalf("configured footer missing contact link:\n%s", truncate(body, 400))
 	}
 }
 
@@ -2130,7 +2278,7 @@ func TestAuditTrailPersistence(t *testing.T) {
 	if up.ID == "" {
 		t.Fatal("upload failed")
 	}
-	delReq, _ := http.NewRequest(http.MethodDelete, env.ts.URL+"/api/v1/images/"+up.ID, nil)
+	delReq := mustNewRequest(t, http.MethodDelete, env.ts.URL+"/api/v1/images/"+up.ID, nil)
 	delReq.Header.Set("X-CSRF-Token", csrf)
 	delResp, err := env.client.Do(delReq)
 	if err != nil {
@@ -2142,7 +2290,7 @@ func TestAuditTrailPersistence(t *testing.T) {
 	}
 
 	payload := strings.NewReader(`{"name":"t","scopes":"upload,read,delete"}`)
-	tokReq, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/tokens", payload)
+	tokReq := mustNewRequest(t, http.MethodPost, env.ts.URL+"/api/v1/tokens", payload)
 	tokReq.Header.Set("Content-Type", "application/json")
 	tokReq.Header.Set("X-CSRF-Token", csrf)
 	tokResp, err := env.client.Do(tokReq)
@@ -2152,15 +2300,21 @@ func TestAuditTrailPersistence(t *testing.T) {
 	var tokBody struct {
 		ID string `json:"id"`
 	}
-	_ = json.NewDecoder(tokResp.Body).Decode(&tokBody)
+	err = json.NewDecoder(tokResp.Body).Decode(&tokBody)
 	tokResp.Body.Close()
-	revReq, _ := http.NewRequest(http.MethodDelete, env.ts.URL+"/api/v1/tokens/"+tokBody.ID, nil)
+	if tokResp.StatusCode != http.StatusCreated || err != nil || tokBody.ID == "" {
+		t.Fatalf("create token status=%d err=%v id=%q", tokResp.StatusCode, err, tokBody.ID)
+	}
+	revReq := mustNewRequest(t, http.MethodDelete, env.ts.URL+"/api/v1/tokens/"+tokBody.ID, nil)
 	revReq.Header.Set("X-CSRF-Token", csrf)
 	revResp, err := env.client.Do(revReq)
 	if err != nil {
 		t.Fatal(err)
 	}
 	revResp.Body.Close()
+	if revResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke token status = %d, want 204", revResp.StatusCode)
+	}
 
 	csrf = env.csrf(t, env.client)
 	pwResp, err := env.client.PostForm(env.ts.URL+"/settings/password", url.Values{
@@ -2170,6 +2324,9 @@ func TestAuditTrailPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	pwResp.Body.Close()
+	if pwResp.StatusCode != http.StatusOK || pwResp.Request.URL.Path != "/settings" {
+		t.Fatalf("password change status=%d path=%s", pwResp.StatusCode, pwResp.Request.URL.Path)
+	}
 
 	audits, err := env.store.ListAudit(context.Background(), 50)
 	if err != nil {
@@ -2204,9 +2361,11 @@ func TestDashboardQuotaProgressAndMarkdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	page := readBody(t, resp.Body)
 	resp.Body.Close()
-	page := string(body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dashboard status = %d, want 200", resp.StatusCode)
+	}
 	if strings.Contains(page, `style="width:`) {
 		t.Fatal("dashboard still relies on an inline style blocked by CSP")
 	}
@@ -2277,13 +2436,15 @@ func TestWebUploadRateLimit(t *testing.T) {
 }
 
 func TestWebUploadCleansMultipartTempFiles(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
 	env := newTestEnv(t, func(c *config.Config) { c.MaxUploadBytes = 8 << 20 })
 	env.register(t, env.client, "multipart@example.com", "password123", "")
 	csrf := env.csrf(t, env.client)
 
 	snapshot := func() map[string]bool {
 		t.Helper()
-		entries, err := os.ReadDir(os.TempDir())
+		entries, err := os.ReadDir(tmp)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2312,16 +2473,16 @@ func TestWebUploadCleansMultipartTempFiles(t *testing.T) {
 	if err := mw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	req, _ := http.NewRequest(http.MethodPost, env.ts.URL+"/upload", &buf)
+	req := mustNewRequest(t, http.MethodPost, env.ts.URL+"/upload", &buf)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	resp, err := env.client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body := readBody(t, resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "上传成功") {
-		t.Fatalf("web upload status=%d body=%s", resp.StatusCode, truncate(string(body), 300))
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "上传成功") {
+		t.Fatalf("web upload status=%d body=%s", resp.StatusCode, truncate(body, 300))
 	}
 
 	after := snapshot()
@@ -2340,15 +2501,18 @@ func TestUploadStaticWiring(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dashBody, _ := io.ReadAll(dashResp.Body)
+	dashBody := readBody(t, dashResp.Body)
 	dashResp.Body.Close()
-	if !strings.Contains(string(dashBody), `id="upload-form"`) ||
-		!strings.Contains(string(dashBody), `id="dropzone"`) ||
-		!strings.Contains(string(dashBody), `id="file-input"`) ||
-		!strings.Contains(string(dashBody), `type="file"`) ||
-		!strings.Contains(string(dashBody), `name="file"`) ||
-		!strings.Contains(string(dashBody), `multiple`) ||
-		!strings.Contains(string(dashBody), "/static/app.js") {
+	if dashResp.StatusCode != http.StatusOK {
+		t.Fatalf("dashboard status = %d, want 200", dashResp.StatusCode)
+	}
+	if !strings.Contains(dashBody, `id="upload-form"`) ||
+		!strings.Contains(dashBody, `id="dropzone"`) ||
+		!strings.Contains(dashBody, `id="file-input"`) ||
+		!strings.Contains(dashBody, `type="file"`) ||
+		!strings.Contains(dashBody, `name="file"`) ||
+		!strings.Contains(dashBody, `multiple`) ||
+		!strings.Contains(dashBody, "/static/app.js") {
 		t.Fatal("dashboard is missing drag/paste upload wiring elements")
 	}
 
@@ -2356,9 +2520,11 @@ func TestUploadStaticWiring(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jsBody, _ := io.ReadAll(jsResp.Body)
+	js := readBody(t, jsResp.Body)
 	jsResp.Body.Close()
-	js := string(jsBody)
+	if jsResp.StatusCode != http.StatusOK {
+		t.Fatalf("app.js status = %d, want 200", jsResp.StatusCode)
+	}
 	for _, want := range []string{
 		`getElementById("dropzone")`,
 		`getElementById("file-input")`,
@@ -2390,6 +2556,7 @@ func TestUploadStaticWiring(t *testing.T) {
 // TestComposeUsesTrustedProxyCIDRs guards the production Compose variable
 // name: a typo here silently ignored operator-supplied trusted proxy CIDRs.
 func TestComposeUsesTrustedProxyCIDRs(t *testing.T) {
+	t.Parallel()
 	data, err := os.ReadFile(filepath.Join("..", "..", "deploy", "compose.prod.yml"))
 	if err != nil {
 		t.Fatal(err)
@@ -2420,6 +2587,7 @@ func TestComposeUsesTrustedProxyCIDRs(t *testing.T) {
 // scripts/verify-cdn.sh must correspond to an operation registered in
 // server.go, and every API/origin route registered there must be documented.
 func TestDeploymentGuideAndVerifyScriptMatchRoutes(t *testing.T) {
+	t.Parallel()
 	readRepoFile := func(name string) string {
 		t.Helper()
 		path := filepath.Join("..", "..", name)
@@ -2519,6 +2687,7 @@ func TestDeploymentGuideAndVerifyScriptMatchRoutes(t *testing.T) {
 }
 
 func TestVerifyCDNPreservesDeduplicatedImage(t *testing.T) {
+	t.Parallel()
 	for _, tool := range []string{"bash", "curl", "python3"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s unavailable", tool)
@@ -2546,6 +2715,7 @@ func TestVerifyCDNPreservesDeduplicatedImage(t *testing.T) {
 }
 
 func TestStaticAssetURLsTrackContents(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, nil)
 	resp, err := env.client.Get(env.ts.URL + "/login")
 	if err != nil {
@@ -2553,8 +2723,8 @@ func TestStaticAssetURLsTrackContents(t *testing.T) {
 	}
 	page, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /login: status=%d err=%v", resp.StatusCode, err)
 	}
 	for _, name := range []string{"app.js", "app.css"} {
 		body, err := os.ReadFile("../../web/static/" + name)
@@ -2758,9 +2928,11 @@ func TestSettingsTokenDisplayOnceAndRevoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	settingsBody, _ := io.ReadAll(settingsResp.Body)
+	settingsText := readBody(t, settingsResp.Body)
 	settingsResp.Body.Close()
-	settingsText := string(settingsBody)
+	if settingsResp.StatusCode != http.StatusOK {
+		t.Fatalf("settings status = %d, want 200", settingsResp.StatusCode)
+	}
 	if strings.Contains(settingsText, plaintext) {
 		t.Fatal("settings page exposes the full token after creation")
 	}
@@ -2768,19 +2940,19 @@ func TestSettingsTokenDisplayOnceAndRevoke(t *testing.T) {
 		t.Fatalf("settings page does not show the token prefix %q", storedToken.TokenPrefix)
 	}
 
-	listReq, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/tokens", nil)
+	listReq := mustNewRequest(t, http.MethodGet, env.ts.URL+"/api/v1/tokens", nil)
 	listResp, err := env.client.Do(listReq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	listBody, _ := io.ReadAll(listResp.Body)
+	listBody := readBody(t, listResp.Body)
 	listResp.Body.Close()
-	if listResp.StatusCode != http.StatusOK || strings.Contains(string(listBody), plaintext) {
-		t.Fatalf("token list status=%d leaks plaintext=%v", listResp.StatusCode, strings.Contains(string(listBody), plaintext))
+	if listResp.StatusCode != http.StatusOK || strings.Contains(listBody, plaintext) {
+		t.Fatalf("token list status=%d leaks plaintext=%v", listResp.StatusCode, strings.Contains(listBody, plaintext))
 	}
 
 	// The created token works until the settings page revokes it.
-	meReq, _ := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/me", nil)
+	meReq := mustNewRequest(t, http.MethodGet, env.ts.URL+"/api/v1/me", nil)
 	meReq.Header.Set("Authorization", "Bearer "+plaintext)
 	meResp, err := env.newClient().Do(meReq)
 	if err != nil {
@@ -2796,7 +2968,11 @@ func TestSettingsTokenDisplayOnceAndRevoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	deleteBody := readBody(t, deleteResp.Body)
 	deleteResp.Body.Close()
+	if deleteResp.StatusCode != http.StatusOK || deleteResp.Request.URL.Path != "/settings" || !strings.Contains(deleteBody, "Token 已撤销。") {
+		t.Fatalf("delete token web status=%d path=%s body=%s", deleteResp.StatusCode, deleteResp.Request.URL.Path, truncate(deleteBody, 300))
+	}
 
 	remaining, err := env.store.ListTokens(context.Background(), user.ID)
 	if err != nil {
@@ -2872,7 +3048,10 @@ func TestAdminBucketFormPreservesRegionalCredentials(t *testing.T) {
 
 func TestAdminBucketPoolUploadAndDelete(t *testing.T) {
 	env := newTestEnv(t, nil)
-	hash, _ := auth.HashPassword("admin-password-123")
+	hash, err := auth.HashPassword("admin-password-123")
+	if err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now().Unix()
 	admin := &model.User{
 		ID: id.New("usr"), Email: "pool-admin@example.com", PasswordHash: hash,
@@ -2888,8 +3067,8 @@ func TestAdminBucketPoolUploadAndDelete(t *testing.T) {
 	}
 	pageBody, err := io.ReadAll(page.Body)
 	page.Body.Close()
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || page.StatusCode != http.StatusOK {
+		t.Fatalf("GET /admin status=%d err=%v", page.StatusCode, err)
 	}
 	if !regexp.MustCompile(`name="priority"[^>]*value="100"`).Match(pageBody) {
 		t.Fatal("new bucket form must default priority to 100")
@@ -3000,7 +3179,11 @@ func TestAdminBucketPoolUploadAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	delBucketBody := readBody(t, resp.Body)
 	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Request.URL.Path != "/admin" || !strings.Contains(delBucketBody, "存储桶已删除。") {
+		t.Fatalf("delete bucket status=%d path=%s body=%s", resp.StatusCode, resp.Request.URL.Path, truncate(delBucketBody, 300))
+	}
 	if _, err := env.store.StorageBucketByID(ctx, b.ID); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("bucket still exists after delete: %v", err)
 	}
@@ -3010,7 +3193,11 @@ func TestAdminBucketPoolUploadAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	delDefBody := readBody(t, resp.Body)
 	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Request.URL.Path != "/admin" || !strings.Contains(delDefBody, "服务器默认存储桶不能删除。") {
+		t.Fatalf("delete default bucket status=%d path=%s body=%s", resp.StatusCode, resp.Request.URL.Path, truncate(delDefBody, 300))
+	}
 	if _, err := env.store.StorageBucketByID(ctx, model.DefaultBucketID); err != nil {
 		t.Fatalf("default bucket was removed: %v", err)
 	}
@@ -3136,9 +3323,9 @@ func TestRegisterRejectsShortMultibytePassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(body), "密码长度需在 10 到 200 个字符之间") {
-		t.Fatalf("six-character password was not rejected: status=%d body=%s", resp.StatusCode, truncate(string(body), 300))
+	body := readBody(t, resp.Body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "密码长度需在 10 到 200 个字符之间") {
+		t.Fatalf("six-character password was not rejected: status=%d body=%s", resp.StatusCode, truncate(body, 300))
 	}
 }
 
@@ -3232,4 +3419,458 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+func TestSettingsPasswordChangeValidationAndRevocation(t *testing.T) {
+	createAPIToken := func(t *testing.T, env *testEnv, c *http.Client, name string) string {
+		t.Helper()
+		req := mustNewRequest(t, http.MethodPost, env.ts.URL+"/api/v1/tokens", strings.NewReader(`{"name":"`+name+`","scopes":"upload,read"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", env.csrf(t, c))
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw := readBody(t, resp.Body)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create token %s status=%d body=%s", name, resp.StatusCode, raw)
+		}
+		var out struct {
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal([]byte(raw), &out); err != nil || out.Token == "" {
+			t.Fatalf("decode token %s: err=%v raw=%s", name, err, raw)
+		}
+		return out.Token
+	}
+
+	bearerMe := func(t *testing.T, env *testEnv, token string) int {
+		t.Helper()
+		req := mustNewRequest(t, http.MethodGet, env.ts.URL+"/api/v1/me", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	t.Run("validation_errors", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		env.register(t, env.client, "pw-val@example.com", "password123", "")
+
+		other := env.newClient()
+		env.login(t, other, "pw-val@example.com", "password123")
+		tok := createAPIToken(t, env, env.client, "val-tok")
+
+		for _, tc := range []struct {
+			name    string
+			newPW   string
+			confirm string
+			wantErr string
+		}{
+			{"short_ascii", "short123", "short123", "新密码长度需在 10 到 200 个字符之间。"},
+			{"short_multibyte", "密码密码密码密码密", "密码密码密码密码密", "新密码长度需在 10 到 200 个字符之间。"},
+			{"oversized", strings.Repeat("a", 201), strings.Repeat("a", 201), "新密码长度需在 10 到 200 个字符之间。"},
+			{"mismatch", "valid-password-1", "valid-password-2", "两次输入的新密码不一致。"},
+		} {
+			resp, err := env.client.PostForm(env.ts.URL+"/settings/password", url.Values{
+				"csrf":    {env.csrf(t, env.client)},
+				"current": {"password123"},
+				"new":     {tc.newPW},
+				"confirm": {tc.confirm},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := readBody(t, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || !strings.Contains(body, tc.wantErr) {
+				t.Fatalf("%s: status=%d want=200 err=%q body=%s", tc.name, resp.StatusCode, tc.wantErr, truncate(body, 300))
+			}
+		}
+
+		// Failed validations must not revoke active sessions, tokens, or password.
+		meOther, err := other.Get(env.ts.URL + "/api/v1/me")
+		if err != nil {
+			t.Fatal(err)
+		}
+		meOther.Body.Close()
+		if meOther.StatusCode != http.StatusOK {
+			t.Fatalf("other session /api/v1/me = %d, want 200", meOther.StatusCode)
+		}
+		if code := bearerMe(t, env, tok); code != http.StatusOK {
+			t.Fatalf("bearer /api/v1/me = %d, want 200", code)
+		}
+		env.login(t, env.newClient(), "pw-val@example.com", "password123")
+	})
+
+	t.Run("revokes_other_sessions_and_all_tokens_keeps_current_session", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		env.register(t, env.client, "pw-revoke@example.com", "password123", "")
+		user, err := env.store.UserByEmail(context.Background(), "pw-revoke@example.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		other := env.newClient()
+		env.login(t, other, "pw-revoke@example.com", "password123")
+		if resp, err := other.Get(env.ts.URL + "/api/v1/me"); err != nil {
+			t.Fatal(err)
+		} else {
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("other /api/v1/me before change = %d", resp.StatusCode)
+			}
+		}
+		if resp, err := other.Get(env.ts.URL + "/settings"); err != nil {
+			t.Fatal(err)
+		} else {
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("other /settings before change = %d", resp.StatusCode)
+			}
+		}
+
+		tok1 := createAPIToken(t, env, env.client, "tok-1")
+		tok2 := createAPIToken(t, env, env.client, "tok-2")
+		if code := bearerMe(t, env, tok1); code != http.StatusOK {
+			t.Fatalf("tok1 before change = %d", code)
+		}
+		if code := bearerMe(t, env, tok2); code != http.StatusOK {
+			t.Fatalf("tok2 before change = %d", code)
+		}
+
+		const newPW = "new-strong-password-1"
+		pwResp, err := noRedirectClient(env.client).PostForm(env.ts.URL+"/settings/password", url.Values{
+			"csrf":    {env.csrf(t, env.client)},
+			"current": {"password123"},
+			"new":     {newPW},
+			"confirm": {newPW},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pwResp.Body.Close()
+		assertFlashRedirect(t, pwResp, "/settings", "密码已更新，其他设备已退出登录。")
+
+		// Current active web session remains logged in and sees the flash.
+		curSettings, err := env.client.Get(env.ts.URL + "/settings")
+		if err != nil {
+			t.Fatal(err)
+		}
+		curBody := readBody(t, curSettings.Body)
+		curSettings.Body.Close()
+		if curSettings.StatusCode != http.StatusOK || curSettings.Request.URL.Path != "/settings" || !strings.Contains(curBody, "密码已更新，其他设备已退出登录。") {
+			t.Fatalf("current session /settings status=%d path=%s", curSettings.StatusCode, curSettings.Request.URL.Path)
+		}
+		curMe, err := env.client.Get(env.ts.URL + "/api/v1/me")
+		if err != nil {
+			t.Fatal(err)
+		}
+		curMe.Body.Close()
+		if curMe.StatusCode != http.StatusOK {
+			t.Fatalf("current session /api/v1/me = %d, want 200", curMe.StatusCode)
+		}
+
+		// Other web session is revoked.
+		otherMe, err := other.Get(env.ts.URL + "/api/v1/me")
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherMe.Body.Close()
+		if otherMe.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("other session /api/v1/me after change = %d, want 401", otherMe.StatusCode)
+		}
+		otherSettings, err := noRedirectClient(other).Get(env.ts.URL + "/settings")
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherSettings.Body.Close()
+		if otherSettings.StatusCode != http.StatusSeeOther || otherSettings.Header.Get("Location") != "/login" {
+			t.Fatalf("other session /settings = %d loc=%q, want 303 /login", otherSettings.StatusCode, otherSettings.Header.Get("Location"))
+		}
+
+		// All API tokens are revoked.
+		for i, tok := range []string{tok1, tok2} {
+			if code := bearerMe(t, env, tok); code != http.StatusUnauthorized {
+				t.Fatalf("token %d after change = %d, want 401", i+1, code)
+			}
+		}
+		tokens, err := env.store.ListTokens(context.Background(), user.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tokens) != 0 {
+			t.Fatalf("remaining tokens = %d, want 0", len(tokens))
+		}
+
+		// Old password fails; new password logs in.
+		badClient := env.newClient()
+		badResp, err := badClient.PostForm(env.ts.URL+"/login", url.Values{
+			"csrf":     {env.csrf(t, badClient)},
+			"email":    {"pw-revoke@example.com"},
+			"password": {"password123"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		badBody := readBody(t, badResp.Body)
+		badResp.Body.Close()
+		if badResp.StatusCode != http.StatusOK || !strings.Contains(badBody, "邮箱或密码不正确。") {
+			t.Fatalf("old password login status=%d body=%s", badResp.StatusCode, truncate(badBody, 300))
+		}
+		env.login(t, env.newClient(), "pw-revoke@example.com", newPW)
+	})
+}
+
+func TestAdminBucketUpdateAndDeleteInUse(t *testing.T) {
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+	hash, err := auth.HashPassword("admin-password-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	admin := &model.User{
+		ID: id.New("usr"), Email: "bucket-admin@example.test", PasswordHash: hash,
+		Role: "admin", Status: "active", QuotaBytes: 10 << 20, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := env.store.CreateUser(ctx, admin); err != nil {
+		t.Fatal(err)
+	}
+	adminClient := env.newClient()
+	env.login(t, adminClient, admin.Email, "admin-password-123")
+	adminCSRF := env.csrf(t, adminClient)
+	noRedir := noRedirectClient(adminClient)
+
+	ordinary := env.newClient()
+	env.register(t, ordinary, "ordinary-bucket@example.test", "password123", "")
+
+	createBucket := func(name, maxGB, priority string) *model.StorageBucket {
+		t.Helper()
+		resp, err := noRedir.PostForm(env.ts.URL+"/admin/buckets", url.Values{
+			"csrf":              {adminCSRF},
+			"name":              {name},
+			"region":            {"ap-tokyo-1"},
+			"bucket":            {"bucket-" + strings.ToLower(strings.ReplaceAll(name, " ", "-"))},
+			"access_key_id":     {"AKIAEXAMPLE"},
+			"secret_access_key": {"super-secret"},
+			"max_gb":            {maxGB},
+			"priority":          {priority},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		assertFlashRedirect(t, resp, "/admin", "存储桶已添加并通过读写检查。")
+		list, err := env.store.ListStorageBuckets(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range list {
+			if list[i].Name == name {
+				return &list[i]
+			}
+		}
+		t.Fatalf("created bucket %q not found", name)
+		return nil
+	}
+
+	b1 := createBucket("Bucket One", "1", "10")
+	b2 := createBucket("Bucket Two", "1", "20")
+	_ = b2
+
+	// Non-admin & CSRF rejections on update/delete.
+	for _, path := range []string{"/admin/buckets/" + b1.ID, "/admin/buckets/" + b1.ID + "/delete"} {
+		rOrd, err := noRedirectClient(ordinary).PostForm(env.ts.URL+path, url.Values{"csrf": {env.csrf(t, ordinary)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rOrd.Body.Close()
+		if rOrd.StatusCode != http.StatusForbidden {
+			t.Fatalf("ordinary POST %s = %d, want 403", path, rOrd.StatusCode)
+		}
+		rBadCSRF, err := noRedir.PostForm(env.ts.URL+path, url.Values{"csrf": {"wrong"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rBadCSRF.Body.Close()
+		if rBadCSRF.StatusCode != http.StatusForbidden {
+			t.Fatalf("bad CSRF POST %s = %d, want 403", path, rBadCSRF.StatusCode)
+		}
+	}
+
+	// Invalid update inputs.
+	for _, tc := range []struct {
+		name      string
+		targetID  string
+		bName     string
+		maxGB     string
+		priority  string
+		wantFlash string
+	}{
+		{"negative_max_gb", b1.ID, "Bucket One", "-1", "10", "最大容量格式不正确。"},
+		{"non_numeric_max_gb", b1.ID, "Bucket One", "bad", "10", "最大容量格式不正确。"},
+		{"negative_priority", b1.ID, "Bucket One", "1", "-1", "优先级需在 0 到 1000000 之间。"},
+		{"over_max_priority", b1.ID, "Bucket One", "1", "1000001", "优先级需在 0 到 1000000 之间。"},
+		{"empty_name", b1.ID, "   ", "1", "10", "名称长度需在 1 到 80 个字符之间"},
+		{"long_name", b1.ID, strings.Repeat("桶", 81), "1", "10", "名称长度需在 1 到 80 个字符之间"},
+		{"reserved_default_name", b1.ID, bucket.DefaultName, "1", "10", "该名称保留给服务器默认存储桶"},
+		{"duplicate_name", b1.ID, "Bucket Two", "1", "10", "名称已存在"},
+		{"missing_bucket", "bkt_missing", "Bucket Missing", "1", "10", "存储桶不存在。"},
+	} {
+		resp, err := noRedir.PostForm(env.ts.URL+"/admin/buckets/"+tc.targetID, url.Values{
+			"csrf":     {adminCSRF},
+			"name":     {tc.bName},
+			"max_gb":   {tc.maxGB},
+			"priority": {tc.priority},
+			"enabled":  {"1"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		assertFlashRedirect(t, resp, "/admin", tc.wantFlash)
+	}
+
+	// Default bucket update preserves DefaultName while updating capacity/priority/enabled.
+	resp, err := noRedir.PostForm(env.ts.URL+"/admin/buckets/"+model.DefaultBucketID, url.Values{
+		"csrf":     {adminCSRF},
+		"name":     {"Hack Default Name"},
+		"max_gb":   {"2"},
+		"priority": {"1000"},
+		"enabled":  {"1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	assertFlashRedirect(t, resp, "/admin", "存储桶设置已更新。")
+	def, err := env.store.StorageBucketByID(ctx, model.DefaultBucketID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.Name != bucket.DefaultName || def.MaxBytes != 2<<30 || def.Priority != 1000 || !def.Enabled {
+		t.Fatalf("default bucket invariant broken: %+v", def)
+	}
+
+	// Valid update (disable + rename + priority change) then re-enable.
+	resp, err = noRedir.PostForm(env.ts.URL+"/admin/buckets/"+b1.ID, url.Values{
+		"csrf":     {adminCSRF},
+		"name":     {"Bucket One Updated"},
+		"max_gb":   {"1"},
+		"priority": {"5"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	assertFlashRedirect(t, resp, "/admin", "存储桶设置已更新。")
+	gotB1, err := env.store.StorageBucketByID(ctx, b1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotB1.Name != "Bucket One Updated" || gotB1.Priority != 5 || gotB1.Enabled || gotB1.MaxBytes != 1<<30 {
+		t.Fatalf("updated b1 = %+v", gotB1)
+	}
+
+	// Re-enable b1 and upload an image into it (highest priority = 5).
+	resp, err = noRedir.PostForm(env.ts.URL+"/admin/buckets/"+b1.ID, url.Values{
+		"csrf":     {adminCSRF},
+		"name":     {"Bucket One Updated"},
+		"max_gb":   {"1"},
+		"priority": {"5"},
+		"enabled":  {"1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	assertFlashRedirect(t, resp, "/admin", "存储桶设置已更新。")
+
+	upResp, up := env.upload(t, adminClient, makePNG(t, 4, 4, false), "inuse.png", adminCSRF, "")
+	if upResp.StatusCode != http.StatusCreated || up.BucketID != b1.ID {
+		t.Fatalf("upload status=%d bucket=%q want 201/%q", upResp.StatusCode, up.BucketID, b1.ID)
+	}
+
+	// Shrinking capacity below UsedBytes is rejected.
+	resp, err = noRedir.PostForm(env.ts.URL+"/admin/buckets/"+b1.ID, url.Values{
+		"csrf":     {adminCSRF},
+		"name":     {"Bucket One Updated"},
+		"max_gb":   {"0.000000001"},
+		"priority": {"5"},
+		"enabled":  {"1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	assertFlashRedirect(t, resp, "/admin", "最大容量不能小于当前已用容量")
+
+	// Deleting b1 while it holds an active image returns ErrInUse flash and retains bucket.
+	resp, err = noRedir.PostForm(env.ts.URL+"/admin/buckets/"+b1.ID+"/delete", url.Values{"csrf": {adminCSRF}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	assertFlashRedirect(t, resp, "/admin", "该存储桶仍有图片、待重试的删除任务或正在进行的上传，不能删除。")
+	if _, err := env.store.StorageBucketByID(ctx, b1.ID); err != nil {
+		t.Fatalf("in-use bucket with active image was removed: %v", err)
+	}
+
+	// Delete the image, then add a pending_deletes row; delete must STILL return ErrInUse.
+	delImgReq := mustNewRequest(t, http.MethodDelete, env.ts.URL+"/api/v1/images/"+up.ID, nil)
+	delImgReq.Header.Set("X-CSRF-Token", adminCSRF)
+	delImgResp, err := adminClient.Do(delImgReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delImgResp.Body.Close()
+	if delImgResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete image status = %d", delImgResp.StatusCode)
+	}
+	if err := env.store.AddPendingDelete(ctx, "i/2026/11/retry.png", b1.ID); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = noRedir.PostForm(env.ts.URL+"/admin/buckets/"+b1.ID+"/delete", url.Values{"csrf": {adminCSRF}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	assertFlashRedirect(t, resp, "/admin", "该存储桶仍有图片、待重试的删除任务或正在进行的上传，不能删除。")
+	if _, err := env.store.StorageBucketByID(ctx, b1.ID); err != nil {
+		t.Fatalf("in-use bucket with pending delete was removed: %v", err)
+	}
+
+	// Remove pending delete; now delete succeeds.
+	if err := env.store.RemovePendingDelete(ctx, "i/2026/11/retry.png", b1.ID); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = noRedir.PostForm(env.ts.URL+"/admin/buckets/"+b1.ID+"/delete", url.Values{"csrf": {adminCSRF}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	assertFlashRedirect(t, resp, "/admin", "存储桶已删除。")
+	if _, err := env.store.StorageBucketByID(ctx, b1.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("deleted bucket still present: %v", err)
+	}
+
+	// Default and missing bucket delete flashes.
+	resp, err = noRedir.PostForm(env.ts.URL+"/admin/buckets/"+model.DefaultBucketID+"/delete", url.Values{"csrf": {adminCSRF}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	assertFlashRedirect(t, resp, "/admin", "服务器默认存储桶不能删除。")
+
+	resp, err = noRedir.PostForm(env.ts.URL+"/admin/buckets/bkt_missing/delete", url.Values{"csrf": {adminCSRF}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	assertFlashRedirect(t, resp, "/admin", "存储桶不存在。")
 }

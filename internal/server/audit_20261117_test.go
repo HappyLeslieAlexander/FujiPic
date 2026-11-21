@@ -15,6 +15,7 @@ import (
 )
 
 func TestPrimaryImageHostIsolationAndSharedHostCompatibility(t *testing.T) {
+	t.Parallel()
 	s := &Server{cfg: &config.Config{AppBaseURL: "https://app.test", PublicBaseURL: "https://img.test", PublicBaseAliases: []string{"https://alias.test"}}}
 	called := 0
 	h := s.withImageAlias(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called++; w.WriteHeader(204) }))
@@ -49,6 +50,7 @@ func TestPrimaryImageHostIsolationAndSharedHostCompatibility(t *testing.T) {
 }
 
 func TestOuterAccessLogCapturesMiddlewareRejections(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		path, host, secret string
 		size               int64
@@ -79,6 +81,7 @@ func TestOuterAccessLogCapturesMiddlewareRejections(t *testing.T) {
 }
 
 func TestOuterAccessLogRecordsRecoveredPanicStatus(t *testing.T) {
+	t.Parallel()
 	var logs bytes.Buffer
 	s := &Server{cfg: &config.Config{}, log: slog.New(slog.NewJSONHandler(&logs, nil))}
 	h := s.withRequestID(s.withAccessLog(s.withRecovery(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("test panic") }))))
@@ -101,6 +104,7 @@ func TestOuterAccessLogRecordsRecoveredPanicStatus(t *testing.T) {
 }
 
 func TestLimiterBudgetsDoNotCollide(t *testing.T) {
+	t.Parallel()
 	l := newLimiter()
 	for i := 0; i < 10000; i++ {
 		key := fmt.Sprintf("login:%d", i)
@@ -128,6 +132,7 @@ func TestLimiterBudgetsDoNotCollide(t *testing.T) {
 }
 
 func TestPasswordBusyUsesLocalizedWebFlash(t *testing.T) {
+	t.Parallel()
 	s := &Server{cfg: &config.Config{AppEnv: "development"}}
 	for lang, want := range map[string]string{
 		"en":      "Too many requests. Please try again later.",

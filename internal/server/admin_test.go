@@ -3,7 +3,6 @@ package server_test
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -44,9 +43,9 @@ func TestAdminCreatesOrdinaryUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body := readBody(t, resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 200 || !strings.Contains(string(body), "普通用户已创建") || strings.Contains(string(body), form.Get("password")) {
+	if resp.StatusCode != 200 || resp.Request.URL.Path != "/admin" || !strings.Contains(body, "普通用户已创建") || strings.Contains(body, form.Get("password")) {
 		t.Fatal("admin user creation failed or exposed password")
 	}
 	user, err := env.store.UserByEmail(context.Background(), "newuser@example.test")
@@ -70,25 +69,43 @@ func TestAdminCreatesOrdinaryUser(t *testing.T) {
 	if resp.StatusCode != 200 {
 		t.Fatal("admin lost their session")
 	}
-	for _, tc := range []struct{ email, password, csrf string }{
-		{"newuser@example.test", "replacement-password", csrf},
-		{"invalid", "long-enough-password", csrf},
-		{"invalid-pass@example.test", "short", csrf},
-		{"csrf@example.test", "long-enough-password", "wrong"},
+	noRedir := noRedirectClient(client)
+	for _, tc := range []struct {
+		email, password, csrf, wantFlash string
+		wantStatus                       int
+	}{
+		{"newuser@example.test", "replacement-password", csrf, "该邮箱已注册。", http.StatusSeeOther},
+		{"invalid", "long-enough-password", csrf, "请输入有效的邮箱地址。", http.StatusSeeOther},
+		{"invalid-pass@example.test", "short", csrf, "密码长度需在 10 到 200 个字符之间。", http.StatusSeeOther},
+		{"csrf@example.test", "long-enough-password", "wrong", "", http.StatusForbidden},
 	} {
-		resp, err := client.PostForm(env.ts.URL+"/admin/users", url.Values{
+		resp, err := noRedir.PostForm(env.ts.URL+"/admin/users", url.Values{
 			"csrf": {tc.csrf}, "email": {tc.email}, "password": {tc.password},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
+		errBody := readBody(t, resp.Body)
 		resp.Body.Close()
+		if tc.wantStatus == http.StatusForbidden {
+			if resp.StatusCode != http.StatusForbidden || !strings.Contains(errBody, "CSRF 校验失败") {
+				t.Fatalf("bad csrf POST /admin/users = %d %q", resp.StatusCode, errBody)
+			}
+		} else {
+			assertFlashRedirect(t, resp, "/admin", tc.wantFlash)
+		}
 	}
-	count, _ := env.store.CountUsers(context.Background())
+	count, err := env.store.CountUsers(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if count != 2 {
 		t.Fatalf("invalid create changed user count to %d", count)
 	}
-	logs, _ := env.store.ListAudit(context.Background(), 20)
+	logs, err := env.store.ListAudit(context.Background(), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
 	found := false
 	for _, log := range logs {
 		if log.Action == "admin.user_create" && log.ActorID != nil && *log.ActorID == admin.ID && log.Target == user.ID {
@@ -119,18 +136,21 @@ func TestAdminViewsAndDeletesUserImages(t *testing.T) {
 	ownerClient := env.newClient()
 	env.register(t, ownerClient, "owner@example.test", "owner-password-123", "")
 	ctx := context.Background()
-	owner, _ := env.store.UserByEmail(ctx, "owner@example.test")
+	owner, err := env.store.UserByEmail(ctx, "owner@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
 	resp, img := env.upload(t, ownerClient, makePNG(t, 2, 2, false), "owner-image.png", env.csrf(t, ownerClient), "")
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("upload = %d", resp.StatusCode)
 	}
-	resp, err := client.Get(env.ts.URL + "/admin/images")
+	resp, err = client.Get(env.ts.URL + "/admin/images")
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body := readBody(t, resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 200 || !strings.Contains(string(body), "owner@example.test") || !strings.Contains(string(body), img.ID) || resp.Header.Get("Cache-Control") != "no-store" {
+	if resp.StatusCode != 200 || !strings.Contains(body, "owner@example.test") || !strings.Contains(body, img.ID) || resp.Header.Get("Cache-Control") != "no-store" {
 		t.Fatal("admin gallery missing user image, owner, or private cache policy")
 	}
 	// Existing owner-only API permissions must not broaden even for admins.
@@ -167,7 +187,10 @@ func TestAdminViewsAndDeletesUserImages(t *testing.T) {
 			t.Fatalf("admin delete = %d", resp.StatusCode)
 		}
 	}
-	owner, _ = env.store.UserByID(ctx, owner.ID)
+	owner, err = env.store.UserByID(ctx, owner.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if owner.UsedBytes != 0 || env.objects.Len() != 0 {
 		t.Fatal("admin delete failed to release owner quota or remove object")
 	}
@@ -175,7 +198,10 @@ func TestAdminViewsAndDeletesUserImages(t *testing.T) {
 	if err := env.db.QueryRow(`SELECT COUNT(*) FROM cdn_purges WHERE url = ?`, img.URL).Scan(&purges); err != nil || purges != 1 {
 		t.Fatal("admin delete did not transactionally queue exactly one CDN purge")
 	}
-	logs, _ := env.store.ListAudit(ctx, 20)
+	logs, err := env.store.ListAudit(ctx, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
 	found := false
 	for _, log := range logs {
 		if log.Action == "admin.image_delete" && log.ActorID != nil && *log.ActorID == admin.ID && log.Target == img.ID {
@@ -210,10 +236,10 @@ func TestAdminViewsAndDeletesUserImages(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		body, _ := io.ReadAll(resp.Body)
+		body := readBody(t, resp.Body)
 		resp.Body.Close()
-		if !strings.Contains(string(body), tc.present) || strings.Contains(string(body), tc.absent) {
-			t.Fatal("admin gallery pagination overlapped or missed images")
+		if resp.StatusCode != http.StatusOK || !strings.Contains(body, tc.present) || strings.Contains(body, tc.absent) {
+			t.Fatalf("admin gallery pagination %s status=%d", tc.path, resp.StatusCode)
 		}
 	}
 }

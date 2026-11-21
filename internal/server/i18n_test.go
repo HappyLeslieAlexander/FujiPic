@@ -17,6 +17,7 @@ import (
 )
 
 func TestPreferredLanguage(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ header, want string }{
 		{"", "en"}, {"en-US,en;q=0.9", "en"},
 		{"zh-CN,zh;q=0.9,en;q=0.8", "zh-Hans"}, {"zh-SG", "zh-Hans"}, {"zh", "zh-Hans"},
@@ -41,6 +42,7 @@ func TestPreferredLanguage(t *testing.T) {
 }
 
 func TestTranslationCoverage(t *testing.T) {
+	t.Parallel()
 	containsHan := func(s string) bool {
 		return strings.ContainsFunc(s, func(r rune) bool { return unicode.Is(unicode.Han, r) })
 	}
@@ -124,6 +126,7 @@ func TestTranslationCoverage(t *testing.T) {
 }
 
 func TestBucketMessageTranslation(t *testing.T) {
+	t.Parallel()
 	for _, lang := range []string{"en", "zh-Hant"} {
 		got := translateBucketMessage(lang, "OCI 端点区域为 ap-tokyo-1，但填写的区域为 us-east-1；请使用目标桶所在区域的端点和区域")
 		if !strings.Contains(got, "ap-tokyo-1") || !strings.Contains(got, "us-east-1") || strings.Contains(got, "填写") {

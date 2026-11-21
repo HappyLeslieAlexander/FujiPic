@@ -28,6 +28,7 @@ type countingHealth struct {
 func (c *countingHealth) Health(context.Context) error { c.calls.Add(1); return nil }
 
 func TestReadyzCoalescesAndCaches(t *testing.T) {
+	t.Parallel()
 	database, err := db.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -59,6 +60,7 @@ func TestReadyzCoalescesAndCaches(t *testing.T) {
 }
 
 func TestLimiterHasBoundedCapacity(t *testing.T) {
+	t.Parallel()
 	l := newLimiter()
 	for i := 0; i < 10001; i++ {
 		l.allow("login:"+fmt.Sprint(i), 1, time.Minute)
@@ -72,6 +74,7 @@ func TestLimiterHasBoundedCapacity(t *testing.T) {
 }
 
 func TestUploadAdmissionBoundedBeforeBodyParsing(t *testing.T) {
+	t.Parallel()
 	s := &Server{cfg: &config.Config{TmpDir: t.TempDir(), MaxUploadBytes: 1 << 20}, uploadSlots: make(chan struct{}, 8), log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	for i := 0; i < 8; i++ {
 		if !s.acquireUpload(httptest.NewRecorder()) {
@@ -101,6 +104,7 @@ func (b *countedBody) Read(p []byte) (int, error) {
 func (*countedBody) Close() error { return nil }
 
 func TestChunkedFormParsingStopsAtLimit(t *testing.T) {
+	t.Parallel()
 	s := &Server{cfg: &config.Config{AppBaseURL: "http://example.test"}}
 	body := &countedBody{Reader: strings.NewReader("csrf=test&email=" + strings.Repeat("x", 1<<20))}
 	r := httptest.NewRequest("POST", "http://example.test/login", nil)

@@ -14,6 +14,7 @@ import (
 // matches any current representation, including one whose storage backend did
 // not expose an ETag.
 func TestNotModifiedWildcardWithoutETag(t *testing.T) {
+	t.Parallel()
 	req := httptest.NewRequest(http.MethodGet, "/i/2026/11/abcdefghijklmnopqrstuvwxyz.png", nil)
 	req.Header.Set("If-None-Match", "*")
 	if !notModified(req, &storage.Object{}) {
@@ -27,6 +28,7 @@ func TestNotModifiedWildcardWithoutETag(t *testing.T) {
 }
 
 func TestIfRangeMatches(t *testing.T) {
+	t.Parallel()
 	modified := time.Date(2026, 11, 10, 12, 34, 56, 0, time.UTC)
 	obj := &storage.Object{ETag: `"abc123"`, LastModified: modified}
 	cases := []struct {
@@ -55,6 +57,7 @@ func TestIfRangeMatches(t *testing.T) {
 }
 
 func TestMaxRequestBytesSaturates(t *testing.T) {
+	t.Parallel()
 	if got := maxRequestBytes(math.MaxInt64); got != math.MaxInt64 {
 		t.Fatalf("maxRequestBytes(MaxInt64) = %d, want MaxInt64", got)
 	}
@@ -65,6 +68,7 @@ func TestMaxRequestBytesSaturates(t *testing.T) {
 }
 
 func TestWriteObjectHeadersOmitsContentLengthForUnknownSize(t *testing.T) {
+	t.Parallel()
 	hUnknown := make(http.Header)
 	writeObjectHeaders(hUnknown, &storage.Object{Size: -1, StatusCode: http.StatusOK}, "image/png", 123)
 	if got := hUnknown.Get("Content-Length"); got != "" {

@@ -128,10 +128,10 @@ func TestLocalizedAuthenticatedPagesAndFlash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body := readBody(t, resp.Body)
 	resp.Body.Close()
-	if !strings.Contains(string(body), "稽核記錄已清空。") {
-		t.Fatalf("flash was not localized: %s", body)
+	if resp.StatusCode != http.StatusOK || resp.Request.URL.Path != "/admin" || !strings.Contains(body, "稽核記錄已清空。") {
+		t.Fatalf("flash was not localized: status=%d path=%s body=%s", resp.StatusCode, resp.Request.URL.Path, body)
 	}
 	// The same public image and static files stay language-neutral and cacheable.
 	for _, path := range []string{strings.TrimPrefix(img.URL, env.ts.URL), "/static/app.js", "/static/app.css", "/healthz", "/readyz"} {
@@ -165,7 +165,7 @@ func TestConcurrentLanguageIsolation(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			req, _ := http.NewRequest("GET", env.ts.URL+"/login", nil)
+			req := mustNewRequest(t, "GET", env.ts.URL+"/login", nil)
 			req.Header.Set("Accept-Language", lang)
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
@@ -173,7 +173,14 @@ func TestConcurrentLanguageIsolation(t *testing.T) {
 				return
 			}
 			defer resp.Body.Close()
-			body, _ := io.ReadAll(resp.Body)
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("status=%d want=200", resp.StatusCode)
+			}
 			if !strings.Contains(string(body), `<html lang="`+lang+`">`) {
 				t.Errorf("request locale leaked: %s", lang)
 			}
@@ -211,18 +218,22 @@ func TestManualLanguagePreference(t *testing.T) {
 			t.Fatalf("invalid persistent cookie: %+v", preference)
 		}
 		for _, path := range []string{"/login", "/register", "/api/v1/me"} {
-			req, _ := http.NewRequest("GET", env.ts.URL+path, nil)
+			req := mustNewRequest(t, "GET", env.ts.URL+path, nil)
 			req.Header.Set("Accept-Language", "zh-TW")
 			resp, err := client.Do(req)
 			if err != nil {
 				t.Fatal(err)
 			}
-			body, _ := io.ReadAll(resp.Body)
+			body := readBody(t, resp.Body)
 			resp.Body.Close()
-			if resp.Header.Get("Content-Language") != lang || resp.Header.Get("Cache-Control") != "no-store" || !strings.Contains(strings.Join(resp.Header.Values("Vary"), ","), "Cookie") {
-				t.Fatalf("manual language lost on %s: %v", path, resp.Header)
+			wantStatus := http.StatusOK
+			if path == "/api/v1/me" {
+				wantStatus = http.StatusUnauthorized
 			}
-			if path == "/login" && (!strings.Contains(string(body), `<html lang="`+lang+`">`) || !strings.Contains(string(body), `value="`+lang+`" aria-current="true"`)) {
+			if resp.StatusCode != wantStatus || resp.Header.Get("Content-Language") != lang || resp.Header.Get("Cache-Control") != "no-store" || !strings.Contains(strings.Join(resp.Header.Values("Vary"), ","), "Cookie") {
+				t.Fatalf("manual language lost on %s: status=%d header=%v", path, resp.StatusCode, resp.Header)
+			}
+			if path == "/login" && (!strings.Contains(body, `<html lang="`+lang+`">`) || !strings.Contains(body, `value="`+lang+`" aria-current="true"`)) {
 				t.Fatal("language selection not reflected in page")
 			}
 		}
@@ -254,8 +265,8 @@ func TestManualLanguagePreference(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp.Body.Close()
-		if resp.Header.Get("Content-Language") != "zh-Hant" {
-			t.Fatal("invalid cookie blocked browser language")
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Language") != "zh-Hant" {
+			t.Fatalf("invalid cookie blocked browser language: status=%d lang=%q", resp.StatusCode, resp.Header.Get("Content-Language"))
 		}
 	}
 	_, adminClient := adminSession(t, env)

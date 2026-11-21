@@ -24,13 +24,23 @@ func TestAuthenticatedRateLimitAccessLogRetainsIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 31 {
+	for i := range 31 {
 		resp, err := env.client.Get(env.ts.URL + "/api/v1/tokens")
 		if err != nil {
 			t.Fatal(err)
 		}
-		io.Copy(io.Discard, resp.Body)
+		_, copyErr := io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
+		if copyErr != nil {
+			t.Fatal(copyErr)
+		}
+		want := http.StatusOK
+		if i == 30 {
+			want = http.StatusTooManyRequests
+		}
+		if resp.StatusCode != want {
+			t.Fatalf("attempt %d: status=%d want=%d", i, resp.StatusCode, want)
+		}
 	}
 	env.ts.Close()
 	close(lines)
