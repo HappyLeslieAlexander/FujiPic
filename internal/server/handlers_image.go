@@ -91,24 +91,27 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 	// Evaluate cache preconditions against the full representation before
 	// applying Range, including unsatisfiable ranges (RFC 9110 §13.2).
 	rangeHeader := r.Header.Get("Range")
-	if rangeHeader != "" && (r.Header.Get("If-Range") != "" ||
-		r.Header.Get("If-None-Match") != "" || r.Header.Get("If-Modified-Since") != "") {
+	hasConditional := r.Header.Get("If-None-Match") != "" || r.Header.Get("If-Modified-Since") != ""
+	if hasConditional || (rangeHeader != "" && r.Header.Get("If-Range") != "") {
 		obj, err := objects.Head(r.Context(), key)
 		if err != nil {
 			if errors.Is(err, storage.ErrNotFound) {
 				imageNotFound(w)
 				return
 			}
-			s.log.Error("head image for if-range", "key", key, "err", err)
+			s.log.Error("head image object", "key", key, "err", err)
 			imageError(w, http.StatusBadGateway)
 			return
+		}
+		if obj.Body != nil {
+			_ = obj.Body.Close()
 		}
 		if notModified(r, obj) {
 			writeObjectHeaders(h, obj, img.MIME, img.SizeBytes)
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
-		if r.Header.Get("If-Range") != "" && !ifRangeMatches(r.Header.Get("If-Range"), obj) {
+		if rangeHeader != "" && r.Header.Get("If-Range") != "" && !ifRangeMatches(r.Header.Get("If-Range"), obj) {
 			rangeHeader = ""
 		}
 	}
@@ -249,14 +252,20 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	// of external probes must never become a burst of cloud API requests.
 	s.readyMu.Lock()
 	defer s.readyMu.Unlock()
-	if time.Since(s.readyAt) >= 10*time.Second {
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
-		s.readyDB = s.store.Ping(ctx) == nil
-		s.readyStorage = s.buckets.Default().Health(ctx) == nil
-		s.readyAt = time.Now()
-	}
 	dbOK, storageOK := s.readyDB, s.readyStorage
+	if time.Since(s.readyAt) >= 10*time.Second {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		pingErr := s.store.Ping(ctx)
+		healthErr := s.buckets.Default().Health(ctx)
+		dbOK = pingErr == nil
+		storageOK = healthErr == nil
+		if !errors.Is(pingErr, context.Canceled) && !errors.Is(healthErr, context.Canceled) {
+			s.readyDB = dbOK
+			s.readyStorage = storageOK
+			s.readyAt = time.Now()
+		}
+	}
 	status := http.StatusOK
 	if !dbOK || !storageOK {
 		status = http.StatusServiceUnavailable

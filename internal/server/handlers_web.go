@@ -53,7 +53,7 @@ func normalizeEmail(raw string) string {
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
 	if !s.limiter.allow("login:ip:"+rateIP(ip), 10, time.Minute) {
-		tooMany(w, 60)
+		tooManyFor(w, r, 60)
 		return
 	}
 	if !s.validCSRF(r) {
@@ -72,10 +72,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.verifyTurnstile(r, "login") {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusForbidden)
-		s.render(w, r, "login", pageData{Title: "登录", Email: email, Error: "人机验证未通过或已过期，请重新验证后再试。"})
+		s.renderStatus(w, r, http.StatusForbidden, "login", pageData{Title: "登录", Email: email, Error: "人机验证未通过或已过期，请重新验证后再试。"})
 		return
 	}
 	if !s.limiter.allow("login:email:"+rateIP(ip)+":"+email, 5, time.Minute) {
@@ -134,7 +131,7 @@ func (s *Server) handleRegisterPage(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
 	if !s.limiter.allow("register:request:"+rateIP(ip), 20, time.Minute) {
-		tooMany(w, 60)
+		tooManyFor(w, r, 60)
 		return
 	}
 	if !s.validCSRF(r) {
@@ -149,8 +146,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	password := r.FormValue("password")
 	invite := strings.TrimSpace(r.FormValue("invite"))
 
-	renderErr := func(msg string) {
-		s.render(w, r, "register", pageData{
+	renderErrStatus := func(status int, msg string) {
+		s.renderStatus(w, r, status, "register", pageData{
 			Title:            "注册",
 			Email:            email,
 			Invite:           invite,
@@ -158,12 +155,12 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			Error:            msg,
 		})
 	}
+	renderErr := func(msg string) {
+		renderErrStatus(http.StatusOK, msg)
+	}
 
 	if !s.verifyTurnstile(r, "signup") {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusForbidden)
-		renderErr("人机验证未通过或已过期，请重新验证后再试。")
+		renderErrStatus(http.StatusForbidden, "人机验证未通过或已过期，请重新验证后再试。")
 		return
 	}
 	if !s.limiter.allow("register:ip:"+rateIP(ip), 5, time.Hour) {
@@ -250,8 +247,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if !s.limiter.allow("logout:ip:"+s.clientIP(r), 30, time.Minute) {
-		tooMany(w, 60)
+	if !s.limiter.allow("logout:ip:"+rateIP(s.clientIP(r)), 30, time.Minute) {
+		tooManyFor(w, r, 60)
 		return
 	}
 	if !s.validCSRF(r) {
@@ -339,7 +336,7 @@ func (s *Server) handleWebUpload(w http.ResponseWriter, r *http.Request) {
 		localizedError(w, "CSRF 校验失败，请刷新页面重试", http.StatusForbidden)
 		return
 	}
-	release, admitted := s.acquireUserUpload(w, user.ID)
+	release, admitted := s.acquireUserUploadFor(w, r, user.ID)
 	if !admitted {
 		return
 	}

@@ -85,7 +85,7 @@ func (s *Server) handleAPIUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes(s.cfg.MaxUploadBytes))
-	release, admitted := s.acquireUserUpload(w, info.User.ID)
+	release, admitted := s.acquireUserUploadFor(w, r, info.User.ID)
 	if !admitted {
 		return
 	}

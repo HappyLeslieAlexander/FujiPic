@@ -542,7 +542,7 @@ func (s *Server) withRequestLimits(next http.Handler) http.Handler {
 				family, limit = "pages", 120
 			}
 			if limit > 0 && !s.limiter.allow(family+":"+user.ID, limit, time.Minute) {
-				tooMany(w, 60)
+				tooManyFor(w, r, 60)
 				return
 			}
 		}
@@ -553,7 +553,11 @@ func (s *Server) withRequestLimits(next http.Handler) http.Handler {
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
 			if r.ContentLength > limit {
-				writeAPIError(w, http.StatusRequestEntityTooLarge, "body_too_large", "请求体过大", nil)
+				if isAPIRequest(r) {
+					writeAPIError(w, http.StatusRequestEntityTooLarge, "body_too_large", "请求体过大", nil)
+				} else {
+					localizedError(w, "请求体过大", http.StatusRequestEntityTooLarge)
+				}
 				return
 			}
 			if !strings.HasPrefix(r.URL.Path, "/api/") {
@@ -568,32 +572,52 @@ func (s *Server) withRequestLimits(next http.Handler) http.Handler {
 	})
 }
 
+func isAPIRequest(r *http.Request) bool {
+	return r == nil || r.URL == nil || strings.HasPrefix(r.URL.Path, "/api/")
+}
+
 // Reserve before multipart parsing as well as image processing, and never
 // wait with an unconsumed upload body while every processing slot is occupied.
 func (s *Server) acquireUpload(w http.ResponseWriter) bool {
+	return s.acquireUploadFor(w, nil)
+}
+
+func (s *Server) acquireUploadFor(w http.ResponseWriter, r *http.Request) bool {
 	select {
 	case s.uploadSlots <- struct{}{}:
 		if !uploadSpaceAvailable(s.cfg.TmpDir, s.cfg.MaxUploadBytes) || !uploadSpaceAvailable(os.TempDir(), s.cfg.MaxUploadBytes) {
 			<-s.uploadSlots
-			writeAPIError(w, http.StatusServiceUnavailable, "temporary_storage_full", "临时存储空间不足，请稍后重试", nil)
+			if isAPIRequest(r) {
+				writeAPIError(w, http.StatusServiceUnavailable, "temporary_storage_full", "临时存储空间不足，请稍后重试", nil)
+			} else {
+				localizedError(w, "临时存储空间不足，请稍后重试", http.StatusServiceUnavailable)
+			}
 			return false
 		}
 		return true
 	default:
 		w.Header().Set("Retry-After", "5")
-		writeAPIError(w, http.StatusServiceUnavailable, "upload_busy", "上传繁忙，请稍后重试", nil)
+		if isAPIRequest(r) {
+			writeAPIError(w, http.StatusServiceUnavailable, "upload_busy", "上传繁忙，请稍后重试", nil)
+		} else {
+			localizedError(w, "上传繁忙，请稍后重试", http.StatusServiceUnavailable)
+		}
 		return false
 	}
 }
 
 func (s *Server) acquireUserUpload(w http.ResponseWriter, userID string) (func(), bool) {
+	return s.acquireUserUploadFor(w, nil, userID)
+}
+
+func (s *Server) acquireUserUploadFor(w http.ResponseWriter, r *http.Request, userID string) (func(), bool) {
 	s.uploadMu.Lock()
 	if s.uploadUsers == nil {
 		s.uploadUsers = make(map[string]int)
 	}
 	if s.uploadUsers[userID] >= 2 {
 		s.uploadMu.Unlock()
-		tooMany(w, 5)
+		tooManyFor(w, r, 5)
 		return nil, false
 	}
 	s.uploadUsers[userID]++
@@ -606,7 +630,7 @@ func (s *Server) acquireUserUpload(w http.ResponseWriter, userID string) (func()
 			delete(s.uploadUsers, userID)
 		}
 	}
-	if !s.acquireUpload(w) {
+	if !s.acquireUploadFor(w, r) {
 		releaseUser()
 		return nil, false
 	}
@@ -625,10 +649,23 @@ func (s *Server) withRecovery(next http.Handler) http.Handler {
 	})
 }
 
+func validRequestID(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) withRequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestID := r.Header.Get("X-Request-ID")
-		if requestID == "" || len(requestID) > 128 {
+		if !validRequestID(requestID) {
 			requestID = id.Random(12)
 		}
 		w.Header().Set("X-Request-ID", requestID)
@@ -852,6 +889,13 @@ type imageView struct {
 }
 
 func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, data pageData) {
+	s.renderStatus(w, r, http.StatusOK, name, data)
+}
+
+func (s *Server) renderStatus(w http.ResponseWriter, r *http.Request, status int, name string, data pageData) {
+	if status == 0 {
+		status = http.StatusOK
+	}
 	data.Language = responseLanguage(w)
 	data.LanguageChoice = manualLanguage(r)
 	if data.LanguageChoice == "" {
@@ -883,12 +927,14 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, name string, dat
 	data.Flash = data.T(data.Flash)
 	var buf strings.Builder
 	if err := s.tmpl.ExecuteTemplate(&buf, name+".html", data); err != nil {
+		w.Header().Del("Set-Cookie")
 		s.log.Error("render template", "template", name, "err", err)
 		http.Error(w, "template error", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
 	_, _ = w.Write([]byte(buf.String()))
 }
 
@@ -981,8 +1027,9 @@ type limiter struct {
 const maxLimitKeys = 16384
 
 type limitFamily struct {
-	entries     map[[32]byte]limitEntry
-	nextCleanup time.Time
+	entries       map[[32]byte]limitEntry
+	nextCleanup   time.Time
+	nextFullSweep time.Time
 }
 
 type limitEntry struct {
@@ -992,6 +1039,18 @@ type limitEntry struct {
 
 func newLimiter() *limiter {
 	return &limiter{families: make(map[string]*limitFamily)}
+}
+
+func sweepExpiredLocked(f *limitFamily, now time.Time) time.Time {
+	var minReset time.Time
+	for k, entry := range f.entries {
+		if !now.Before(entry.reset) {
+			delete(f.entries, k)
+		} else if minReset.IsZero() || entry.reset.Before(minReset) {
+			minReset = entry.reset
+		}
+	}
+	return minReset
 }
 
 func (l *limiter) allow(key string, limit int, window time.Duration) bool {
@@ -1009,18 +1068,27 @@ func (l *limiter) allow(key string, limit int, window time.Duration) bool {
 		l.families[family] = f
 	}
 	if !now.Before(f.nextCleanup) {
-		for key, entry := range f.entries {
-			if !now.Before(entry.reset) {
-				delete(f.entries, key)
-			}
-		}
+		sweepExpiredLocked(f, now)
 		f.nextCleanup = now.Add(time.Minute)
 	}
 	fingerprint := sha256.Sum256([]byte(key))
 	e, exists := f.entries[fingerprint]
-	if now.After(e.reset) {
+	if !exists || !now.Before(e.reset) {
 		if !exists && len(f.entries) >= maxLimitKeys {
-			return false
+			if !now.Before(f.nextFullSweep) {
+				minReset := sweepExpiredLocked(f, now)
+				f.nextCleanup = now.Add(time.Minute)
+				if len(f.entries) >= maxLimitKeys {
+					next := now.Add(time.Second)
+					if !minReset.IsZero() && minReset.After(now) && minReset.Before(next) {
+						next = minReset
+					}
+					f.nextFullSweep = next
+				}
+			}
+			if len(f.entries) >= maxLimitKeys {
+				return false
+			}
 		}
 		f.entries[fingerprint] = limitEntry{reset: now.Add(window), count: 1}
 		return true
@@ -1034,6 +1102,14 @@ func (l *limiter) allow(key string, limit int, window time.Duration) bool {
 }
 
 func tooMany(w http.ResponseWriter, retryAfter int) {
+	tooManyFor(w, nil, retryAfter)
+}
+
+func tooManyFor(w http.ResponseWriter, r *http.Request, retryAfter int) {
 	w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
-	writeAPIError(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁，请稍后再试", nil)
+	if isAPIRequest(r) {
+		writeAPIError(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁，请稍后再试", nil)
+		return
+	}
+	localizedError(w, "请求过于频繁，请稍后再试", http.StatusTooManyRequests)
 }

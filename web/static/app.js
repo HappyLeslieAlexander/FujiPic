@@ -57,7 +57,7 @@
       });
       reset.addEventListener("click", () => {
         group.querySelectorAll('input[type="checkbox"]').forEach(b => { b.checked = false; });
-        search.value = "";
+        if (!search.name) search.value = "";
         group.querySelectorAll(".filter-option").forEach(o => { o.hidden = false; });
         update();
       });
@@ -66,7 +66,7 @@
         // Server-side user search can return a partial list, so the label
         // explicitly says this selects the current list, not every account.
         group.querySelectorAll('input[type="checkbox"]').forEach(b => { b.checked = true; });
-        search.value = "";
+        if (!search.name) search.value = "";
         group.querySelectorAll(".filter-option").forEach(o => { o.hidden = false; });
         update();
       });
@@ -117,26 +117,29 @@
     row.state.className = cls || "muted";
   }
 
-  function prependCard(img) {
-    if (!gallery) return false;
-    if (img.id && gallery.querySelector(`figure[data-id="${CSS.escape(img.id)}"]`)) {
-      return false;
-    }
-    document.getElementById("gallery-empty")?.remove();
+  function buildCard(img) {
+    if (!img || typeof img.id !== "string" || !img.id) return null;
     const figure = el("figure", "thumb");
     figure.dataset.id = img.id;
     const pending = img.processing_state && img.processing_state !== "ready";
     const displayURL = img.preview_url || (pending ? "" : img.url);
-    const link = el("a");
-    link.href = displayURL || img.original_url || img.url;
-    link.target = "_blank";
-    link.rel = "noopener";
-    const image = el("img");
-    if (displayURL) image.src = displayURL;
-    image.alt = img.name || "";
-    image.loading = "lazy";
-    if (displayURL) link.append(image);
-    else link.append(el("p", "empty", t(img.processing_state === "failed" ? "预览失败，原图仍可下载" : "预览处理中")));
+    let media;
+    if (displayURL) {
+      const link = el("a");
+      link.href = displayURL;
+      link.target = "_blank";
+      link.rel = "noopener";
+      const image = el("img");
+      image.src = displayURL;
+      image.alt = img.name || "";
+      image.loading = "lazy";
+      link.append(image);
+      media = link;
+    } else {
+      const empty = el("p", "empty", t(img.processing_state === "failed" ? "预览失败，原图仍可下载" : "预览处理中"));
+      if (img.processing_state) empty.dataset.mediaState = img.processing_state;
+      media = empty;
+    }
     const caption = el("figcaption");
     const name = el("span", "name", img.name || "image");
     name.title = img.name || "";
@@ -160,42 +163,190 @@
     footer.append(original, deleteButton(img.id));
     actions.append(footer);
     caption.append(name, meta, actions);
-    figure.append(link, caption);
+    figure.append(media, caption);
+    return figure;
+  }
+
+  function prependCard(img) {
+    if (!gallery || !img || !img.id) return false;
+    if (gallery.querySelector(`figure[data-id="${CSS.escape(img.id)}"]`)) {
+      return false;
+    }
+    const figure = buildCard(img);
+    if (!figure) return false;
+    document.getElementById("gallery-empty")?.remove();
     gallery.prepend(figure);
+    const pending = img.processing_state && img.processing_state !== "ready";
     if (pending && img.processing_state !== "failed") watchPreview(img.id);
     return true;
   }
 
-  // One list request per interval, rather than polling each card and exhausting
-  // the user's API read budget. Never reload a page with unsaved selections.
+  // Poll pending preview cards on the current page: use one list request for
+  // recent uploads, then bounded round-robin single-image checks for older
+  // pages so we stay well within the 300 req/min API read budget.
+  const MAX_PREVIEW_CHECKS = 60;
+  const MAX_DIRECT_PREVIEW_POLLS = 8;
+  const PREVIEW_POLL_MS = 10000;
   const pendingPreviews = new Set();
-  let previewTimer;
+  const offTop100 = new Set();
+  let previewTimer = null;
   let previewChecks = 0;
-  function watchPreview(id) {
-    pendingPreviews.add(id);
-    if (!previewTimer && previewChecks < 60) previewTimer = setTimeout(checkPreviews, 10000);
+
+  function schedulePreviewCheck(delay = PREVIEW_POLL_MS) {
+    if (!previewTimer && pendingPreviews.size && previewChecks < MAX_PREVIEW_CHECKS) {
+      previewTimer = setTimeout(checkPreviews, delay);
+    }
   }
+
+  function watchPreview(id) {
+    if (!id) return;
+    if (!pendingPreviews.has(id)) {
+      previewChecks = 0;
+      offTop100.delete(id);
+    }
+    pendingPreviews.add(id);
+    schedulePreviewCheck();
+  }
+
+  function parseRetryAfterMs(resp) {
+    const raw = resp.headers?.get?.("Retry-After");
+    const secs = Number.parseInt(raw, 10);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.max(PREVIEW_POLL_MS, secs * 1000);
+    }
+    return PREVIEW_POLL_MS;
+  }
+
+  function applyPreviewUpdate(img) {
+    if (!img || !img.id) return false;
+    if (img.processing_state !== "ready" && img.processing_state !== "failed") {
+      return false;
+    }
+    const card = gallery?.querySelector(`figure[data-id="${CSS.escape(img.id)}"]`);
+    pendingPreviews.delete(img.id);
+    offTop100.delete(img.id);
+    if (!card) return true;
+    const replacement = buildCard(img);
+    if (replacement) card.replaceWith(replacement);
+    return true;
+  }
+
   async function checkPreviews() {
     previewTimer = null;
-    previewChecks++;
+    for (const id of Array.from(pendingPreviews)) {
+      if (!gallery?.querySelector(`figure[data-id="${CSS.escape(id)}"]`)) {
+        pendingPreviews.delete(id);
+        offTop100.delete(id);
+      }
+    }
+    if (!pendingPreviews.size) {
+      previewChecks = 0;
+      return;
+    }
+
+    let nextDelay = PREVIEW_POLL_MS;
+    let countedCheck = false;
+    let authStopped = false;
+    let rateLimited = false;
+
+    const topCandidates = [];
+    const directCandidates = [];
+    for (const id of pendingPreviews) {
+      if (offTop100.has(id)) directCandidates.push(id);
+      else topCandidates.push(id);
+    }
+
     try {
-      const resp = await fetch('/api/v1/images?limit=100', {headers: {'Accept': 'application/json'}});
-      if (resp.ok) {
-        for (const img of (await resp.json()).items || []) {
-          if (!pendingPreviews.has(img.id) || !['ready', 'failed'].includes(img.processing_state)) continue;
-          const card = gallery?.querySelector(`figure[data-id="${CSS.escape(img.id)}"]`);
-          pendingPreviews.delete(img.id);
-          if (!card) continue;
-          // Keep ordering and count stable while replacing only this card.
-          const marker = document.createComment('preview');
-          card.replaceWith(marker);
-          prependCard(img);
-          const replacement = gallery.querySelector(`figure[data-id="${CSS.escape(img.id)}"]`);
-          marker.replaceWith(replacement);
+      if (topCandidates.length > 0) {
+        const resp = await fetch("/api/v1/images?limit=100", { headers: { Accept: "application/json" } });
+        if (resp.status === 401 || resp.status === 403) {
+          authStopped = true;
+        } else if (resp.status === 429) {
+          rateLimited = true;
+          nextDelay = parseRetryAfterMs(resp);
+        } else if (resp.ok) {
+          countedCheck = true;
+          const data = await resp.json();
+          const byID = new Map();
+          for (const img of data?.items || []) {
+            if (img && img.id) byID.set(img.id, img);
+          }
+          for (const id of topCandidates) {
+            const img = byID.get(id);
+            if (img) {
+              applyPreviewUpdate(img);
+            } else if (data?.next_cursor) {
+              offTop100.add(id);
+              directCandidates.push(id);
+            } else {
+              pendingPreviews.delete(id);
+              offTop100.delete(id);
+            }
+          }
+        } else {
+          countedCheck = true;
         }
       }
-    } catch (_) { /* bounded retries; refresh remains available */ }
-    if (pendingPreviews.size && previewChecks < 60) previewTimer = setTimeout(checkPreviews, 10000);
+
+      if (!authStopped && !rateLimited && directCandidates.length > 0) {
+        const batch = directCandidates.slice(0, MAX_DIRECT_PREVIEW_POLLS);
+        for (const id of batch) {
+          const resp = await fetch(`/api/v1/images/${encodeURIComponent(id)}`, {
+            headers: { Accept: "application/json" },
+          });
+          if (resp.status === 401 || resp.status === 403) {
+            authStopped = true;
+            break;
+          }
+          if (resp.status === 429) {
+            rateLimited = true;
+            nextDelay = parseRetryAfterMs(resp);
+            break;
+          }
+          countedCheck = true;
+          if (resp.status === 404) {
+            pendingPreviews.delete(id);
+            offTop100.delete(id);
+            continue;
+          }
+          if (resp.ok) {
+            const img = await resp.json();
+            if (!applyPreviewUpdate(img)) {
+              if (pendingPreviews.has(id)) {
+                pendingPreviews.delete(id);
+                pendingPreviews.add(id);
+              }
+            }
+          } else if (pendingPreviews.has(id)) {
+            pendingPreviews.delete(id);
+            pendingPreviews.add(id);
+          }
+        }
+      }
+    } catch (_) {
+      countedCheck = true;
+    }
+
+    if (authStopped) {
+      pendingPreviews.clear();
+      offTop100.clear();
+      previewChecks = 0;
+      return;
+    }
+    if (countedCheck && !rateLimited) {
+      previewChecks++;
+    }
+    if (!pendingPreviews.size) {
+      previewChecks = 0;
+      return;
+    }
+    if (!previewTimer && previewChecks >= MAX_PREVIEW_CHECKS) {
+      pendingPreviews.clear();
+      offTop100.clear();
+      previewChecks = 0;
+      return;
+    }
+    schedulePreviewCheck(nextDelay);
   }
   for (const state of document.querySelectorAll('#gallery [data-media-state="pending"], #gallery [data-media-state="processing"]')) {
     watchPreview(state.closest('figure').dataset.id);
@@ -269,6 +420,13 @@
           progress.remove();
           const added = prependCard(body);
           if (!body.deduplicated && added) adjustImageCount(1);
+          if (!added && body.processing_state && body.processing_state !== "ready" && body.processing_state !== "failed") {
+            const existing = gallery?.querySelector(`figure[data-id="${CSS.escape(body.id)}"]`);
+            if (existing) {
+              previewChecks = 0;
+              watchPreview(body.id);
+            }
+          }
           refreshMe();
         } else {
           const msg = body?.error?.message || t("失败（HTTP {status}）", { status: xhr.status });
@@ -405,6 +563,8 @@
             card.remove();
             adjustImageCount(-1);
           }
+          pendingPreviews.delete(id);
+          offTop100.delete(id);
           refreshMe();
           if (gallery && !gallery.querySelector("figure")) {
             const empty = el("p", "empty", t("还没有图片，上传第一张吧。"));
