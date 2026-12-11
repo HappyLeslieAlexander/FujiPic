@@ -495,8 +495,8 @@ func (s *Server) handleTokenCreateWeb(w http.ResponseWriter, r *http.Request) {
 	days := 0
 	if daysStr := strings.TrimSpace(r.FormValue("days")); daysStr != "" {
 		parsed, err := strconv.Atoi(daysStr)
-		if err != nil || parsed < 1 || parsed > 3650 {
-			s.renderSettings(w, r, user, pageData{Error: "有效天数需在 1 到 3650 之间。"})
+		if err != nil || parsed < -1 || parsed == 0 || parsed > 3650 {
+			s.renderSettings(w, r, user, pageData{Error: "有效天数需为 -1（永久）或 1 到 3650 之间的整数。"})
 			return
 		}
 		days = parsed

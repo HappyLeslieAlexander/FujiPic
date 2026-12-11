@@ -476,8 +476,8 @@ func (s *Server) handleAPITokenCreate(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "bad_scopes", "scopes 只能包含 upload,read,delete", nil)
 		return
 	}
-	if req.ExpiresInDays != 0 && (req.ExpiresInDays < 1 || req.ExpiresInDays > 3650) {
-		writeAPIError(w, http.StatusBadRequest, "bad_expiry", "expires_in_days 需在 1 到 3650 之间", nil)
+	if req.ExpiresInDays < -1 || req.ExpiresInDays > 3650 {
+		writeAPIError(w, http.StatusBadRequest, "bad_expiry", "expires_in_days 需为 -1（永久）、0（站点默认值）或 1 到 3650 之间的整数", nil)
 		return
 	}
 	expires := s.tokenExpiry(req.ExpiresInDays)

@@ -2773,6 +2773,7 @@ func TestTokenTTLAppliesDefaultExpiry(t *testing.T) {
 	create(`{"name":"default-ttl","scopes":"upload,read"}`)
 	create(`{"name":"zero-default-ttl","scopes":"read","expires_in_days":0}`)
 	create(`{"name":"explicit","scopes":"upload,read","expires_in_days":1}`)
+	create(`{"name":"permanent","scopes":"read","expires_in_days":-1}`)
 
 	user, err := env.store.UserByEmail(context.Background(), "token-ttl@example.com")
 	if err != nil {
@@ -2782,11 +2783,17 @@ func TestTokenTTLAppliesDefaultExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tokens) != 3 {
-		t.Fatalf("tokens = %d, want 3", len(tokens))
+	if len(tokens) != 4 {
+		t.Fatalf("tokens = %d, want 4", len(tokens))
 	}
 	now := time.Now().Unix()
 	for _, tok := range tokens {
+		if tok.Name == "permanent" {
+			if tok.ExpiresAt != nil {
+				t.Fatal("explicit permanent token has an expiry")
+			}
+			continue
+		}
 		if tok.ExpiresAt == nil {
 			t.Fatalf("token %q has no expiry", tok.Name)
 		}
@@ -2887,12 +2894,12 @@ func TestAdminPageReportsDatabaseErrors(t *testing.T) {
 // creates and revokes web-session API tokens, and the plaintext appears
 // only in the immediate creation response.
 func TestSettingsTokenDisplayOnceAndRevoke(t *testing.T) {
-	env := newTestEnv(t, nil)
+	env := newTestEnv(t, func(cfg *config.Config) { cfg.TokenTTL = 90 * 24 * time.Hour })
 	env.register(t, env.client, "settings-token@example.com", "password123", "")
 	csrf := env.csrf(t, env.client)
 
 	createResp, err := env.client.PostForm(env.ts.URL+"/settings/tokens", url.Values{
-		"csrf": {csrf}, "name": {"web-token-e2e"}, "scopes": {"upload,read"},
+		"csrf": {csrf}, "name": {"web-token-e2e"}, "scopes": {"upload,read"}, "days": {"-1"},
 	})
 	if err != nil {
 		t.Fatalf("create web token: %v", err)
@@ -2920,6 +2927,9 @@ func TestSettingsTokenDisplayOnceAndRevoke(t *testing.T) {
 		t.Fatalf("stored tokens = %d, want 1", len(stored))
 	}
 	storedToken := stored[0]
+	if storedToken.ExpiresAt != nil {
+		t.Fatal("web token created with -1 days has an expiry")
+	}
 	if storedToken.TokenHash == plaintext || storedToken.TokenPrefix == plaintext {
 		t.Fatal("full plaintext token was persisted")
 	}

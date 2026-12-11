@@ -78,7 +78,7 @@ type languageOption struct {
 
 func (p pageData) LanguageOptions() []languageOption {
 	// Autonyms stay readable regardless of the currently selected UI language.
-	return []languageOption{{"zh-Hans", "简体中文"}, {"zh-Hant", "繁體中文"}, {"en", "English"}, {"auto", p.T("跟随浏览器")}}
+	return []languageOption{{"zh-Hans", "简体中文"}, {"zh-Hant", "正體中文"}, {"en", "English"}, {"auto", p.T("跟随浏览器")}}
 }
 
 func loadTranslations() map[string][2]string {

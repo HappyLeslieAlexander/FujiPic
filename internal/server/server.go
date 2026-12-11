@@ -457,10 +457,12 @@ func (s *Server) validOrigin(r *http.Request) bool {
 		effectivePort(got) == effectivePort(base)
 }
 
-// tokenExpiry returns the expiration for a newly created API token. An
-// explicit positive day count wins; otherwise TOKEN_TTL supplies a default
-// lifetime. A zero or negative TTL means tokens do not expire.
+// tokenExpiry accepts validated days: -1 never expires, 0 uses TOKEN_TTL,
+// and a positive value sets an explicit lifetime.
 func (s *Server) tokenExpiry(days int) *int64 {
+	if days == -1 {
+		return nil
+	}
 	now := time.Now()
 	if days > 0 {
 		v := now.Add(time.Duration(days) * 24 * time.Hour).Unix()

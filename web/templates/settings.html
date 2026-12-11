@@ -69,7 +69,7 @@
         <option value="read">{{.T "仅读取"}}</option>
       </select>
     </label>
-    <label>{{.T "有效天数"}} <input type="number" name="days" min="1" max="3650" value="90"></label>
+    <label>{{.T "有效天数（-1 表示永久）"}} <input type="number" name="days" min="-1" max="3650" value="90"></label>
     <button type="submit">{{.T "创建 Token"}}</button>
   </form>
 
