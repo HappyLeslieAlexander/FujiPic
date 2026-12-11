@@ -25,6 +25,18 @@ go vet ./...
 gofmt -l cmd internal migrations web   # must be empty
 ```
 
+For frontend, converter server, or CDN script changes, run the relevant checks from the repository root:
+
+```bash
+node --check web/static/app.js
+node --test scripts/test-app-js.mjs
+python3 -B scripts/test-browser.py  # requires Chrome/Chromium; set CHROME_BIN if needed
+PYTHONPATH=converter python3 -B -m unittest -v test_server
+bash -n scripts/verify-cdn.sh       # syntax only; does not verify a live CDN
+```
+
+Native decoder tests run inside the network-disabled converter image. See `.github/workflows/ci.yml` for the read-only mount and invocation.
+
 Make targets:
 
 ```bash
@@ -35,6 +47,8 @@ make vet
 make fmt
 make backup
 ```
+
+For example, `DATABASE_PATH=./data/fujipic.db fujipic backup -out ./backup/manual.db` selects the source database by environment variable and the destination by flag. There is no `--db` flag.
 
 ## Local run
 
