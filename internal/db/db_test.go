@@ -27,7 +27,7 @@ func TestOpenMigratesAndIsIdempotent(t *testing.T) {
 	if err := database.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 11 {
+	if version != 13 {
 		t.Fatalf("schema version = %d", version)
 	}
 	for _, table := range []string{"users", "sessions", "api_tokens", "images", "storage_buckets", "invites", "pending_deletes", "cdn_purges", "audit_logs"} {
@@ -288,8 +288,8 @@ INSERT INTO pending_deletes(object_key, bucket_id, created_at) VALUES('i/2026/11
 	if err := database.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 11 {
-		t.Fatalf("schema version = %d, want 11", version)
+	if version != 13 {
+		t.Fatalf("schema version = %d, want 13", version)
 	}
 	var names int
 	if err := database.QueryRowContext(ctx,
@@ -487,8 +487,8 @@ VALUES
 	defer database.Close()
 
 	var version, violations, fkEnabled int
-	if err := database.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 11 {
-		t.Fatalf("schema version = %d, err = %v; want 11", version, err)
+	if err := database.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 13 {
+		t.Fatalf("schema version = %d, err = %v; want 13", version, err)
 	}
 	if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_foreign_key_check`).Scan(&violations); err != nil || violations != 0 {
 		t.Fatalf("foreign key violations = %d, err = %v", violations, err)

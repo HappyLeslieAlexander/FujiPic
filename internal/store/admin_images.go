@@ -292,9 +292,18 @@ func deleteImageBatchTx(ctx context.Context, tx *sql.Tx, actorID, ip string, ima
 		return err
 	}
 	ts := now()
+	// Thumbnail bytes are included in preview_bytes; enqueue the separate
+	// object and its URLs before deleting the media jobs below.
+	const thumbs = ` FROM media_jobs j JOIN deletion_batch d ON j.image_id=d.id WHERE j.thumb_key<>''`
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO pending_deletes(object_key,bucket_id,created_at) SELECT j.thumb_key,d.bucket_id,?`+thumbs, ts); err != nil {
+		return err
+	}
 	for _, base := range bases {
 		if base == "" {
 			continue
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO cdn_purges(url,created_at) SELECT ? || j.thumb_key,?`+thumbs, strings.TrimRight(base, "/")+"/", ts); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO cdn_purges(url,created_at) SELECT ? || object_key,? FROM deletion_batch UNION ALL SELECT ? || preview_key,? FROM deletion_batch WHERE preview_key<>''`, strings.TrimRight(base, "/")+"/", ts, strings.TrimRight(base, "/")+"/", ts); err != nil {
 			return err

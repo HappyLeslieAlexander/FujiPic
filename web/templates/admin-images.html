@@ -58,7 +58,7 @@
     {{range .AdminImages}}
     <figure class="thumb">
       <label class="check image-selection"><input type="checkbox" name="image" value="{{.ID}}" form="bulk-image-delete"> {{$.T "选择图片"}}</label>
-      {{if .PreviewURL}}<a href="{{.PreviewURL}}" target="_blank" rel="noopener"><img src="{{.PreviewURL}}" alt="{{.Name}}" loading="lazy"></a>{{else}}<p class="empty">{{if eq .ProcessingState "failed"}}{{$.T "预览失败，原图仍可下载"}}{{else}}{{$.T "预览处理中"}}{{end}}</p>{{end}}
+      {{if .PreviewURL}}<a href="{{.PreviewURL}}" target="_blank" rel="noopener"><img src="{{or .ThumbnailURL .PreviewURL}}" alt="{{.Name}}" loading="lazy"></a>{{else}}<p class="empty">{{if eq .ProcessingState "failed"}}{{$.T .FailureMessage}}{{else}}{{$.T "预览处理中"}}{{end}}</p>{{end}}
       <figcaption>
         <span class="name" title="{{.Name}}">{{.Name}}</span>
         <span class="meta">{{$.T "上传者："}} {{.OwnerEmail}}</span>

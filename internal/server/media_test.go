@@ -49,7 +49,8 @@ func TestExtendedOriginalAndPreviewDelivery(t *testing.T) {
 		}
 		key := strings.TrimSuffix(res.Image.ObjectKey, "."+imagefile.ExtendedFormat(res.Image.ObjectKey)) + "-abcdefghijklmnopqrstuv.preview.png"
 		png := makePNG(t, 2, 2, false)
-		if err := env.store.ReservePreview(ctx, *j, key, int64(len(png))); err != nil {
+		thumbKey := strings.TrimSuffix(key, ".preview.png") + ".thumb.png"
+		if err := env.store.ReservePreviewPair(ctx, *j, key, int64(len(png)), thumbKey, int64(len(png))); err != nil {
 			t.Fatal(err)
 		}
 		if err := env.objects.Put(ctx, key, strings.NewReader(string(png)), int64(len(png)), "image/png"); err != nil {
@@ -65,6 +66,30 @@ func TestExtendedOriginalAndPreviewDelivery(t *testing.T) {
 		}
 		if err := env.store.CompletePreview(ctx, *j); err != nil {
 			t.Fatal(err)
+		}
+		if err := env.objects.Put(ctx, thumbKey, bytes.NewReader(png), int64(len(png)), "image/png"); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{key, thumbKey} {
+			head, err := client.Head(env.ts.URL + "/" + path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			head.Body.Close()
+			etag := head.Header.Get("ETag")
+			if head.StatusCode != 200 || etag == "" {
+				t.Fatal("missing validator", head.StatusCode)
+			}
+			r := mustNewRequest(t, "GET", env.ts.URL+"/"+path, nil)
+			r.Header.Set("If-None-Match", etag)
+			cached, err := client.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cached.Body.Close()
+			if cached.StatusCode != 304 || cached.Header.Get("Cache-Control") != "public, max-age=0, must-revalidate" || cached.Header.Get("CDN-Cache-Control") != "public, max-age=31536000" || len(cached.Cookies()) != 0 {
+				t.Fatalf("conditional preview response: %d %v", cached.StatusCode, cached.Header)
+			}
 		}
 		req, _ := http.NewRequest("GET", env.ts.URL+"/"+key, nil)
 		req.Header.Set("Range", "bytes=0-7")

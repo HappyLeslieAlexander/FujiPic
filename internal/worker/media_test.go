@@ -20,9 +20,80 @@ import (
 	"fujipic/internal/model"
 	"fujipic/internal/storage"
 	"fujipic/internal/store"
+	"fujipic/migrations"
 )
 
 type previewConverter struct{}
+
+func TestUpgradeBackfillsPublishedPreviewWithoutChangingLink(t *testing.T) {
+	ctx := context.Background()
+	s, objects, _, img, closeDB := setupMediaFixture(t, 1<<20, 0, "svg", 3)
+	defer closeDB()
+	var data bytes.Buffer
+	if err := png.Encode(&data, image.NewNRGBA(image.Rect(0, 0, 1000, 500))); err != nil {
+		t.Fatal(err)
+	}
+	j, err := s.ClaimMedia(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := strings.TrimSuffix(img.ObjectKey, ".svg") + "-abcdefghijklmnopqrstuv.preview.png"
+	if err := s.ReservePreview(ctx, *j, key, int64(data.Len())); err != nil {
+		t.Fatal(err)
+	}
+	if err := objects.Put(ctx, key, bytes.NewReader(data.Bytes()), int64(data.Len()), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompletePreview(ctx, *j); err != nil {
+		t.Fatal(err)
+	}
+	// Reapply the backfill migration to the populated legacy-ready state.
+	if _, err := s.DB().Exec(`DROP TABLE thumbnail_backfill`); err != nil {
+		t.Fatal(err)
+	}
+	script, err := migrations.FS.ReadFile("0013_backfill_gallery_thumbnails.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().Exec(string(script)); err != nil {
+		t.Fatal(err)
+	}
+	m := Media{Store: s, Buckets: &mapBuckets{def: objects, stores: map[string]storage.Store{model.DefaultBucketID: objects}}, TempDir: t.TempDir()}
+	m.RunOnce(ctx)
+	status, err := s.MediaStatus(ctx, img.ID)
+	if err != nil || status.State != "ready" || status.PreviewKey != key || status.ThumbKey == "" || status.PreviewBytes != int64(data.Len()) {
+		t.Fatalf("backfilled status: %+v, %v", status, err)
+	}
+	if _, err := objects.Head(ctx, status.ThumbKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimLegacyThumbnail(ctx); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("already processed", err)
+	}
+	if deletes, err := s.PendingDeletes(ctx, 10); err != nil || len(deletes) != 0 {
+		t.Fatal("published object queued for removal", deletes, err)
+	}
+}
+
+func TestGalleryThumbnailFitsCard(t *testing.T) {
+	var b bytes.Buffer
+	if err := png.Encode(&b, image.NewNRGBA(image.Rect(0, 0, 1000, 500))); err != nil {
+		t.Fatal(err)
+	}
+	info, err := imagefile.Process(&b, t.TempDir(), 1<<20, 500000, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer info.Cleanup()
+	thumb, err := galleryThumbnail(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(thumb))
+	if err != nil || cfg.Width != 480 || cfg.Height != 240 {
+		t.Fatalf("thumbnail %v: %v", cfg, err)
+	}
+}
 
 func (previewConverter) Convert(_ context.Context, _, _, tmp string, _ int64, _ int) (*imagefile.Info, error) {
 	var b bytes.Buffer

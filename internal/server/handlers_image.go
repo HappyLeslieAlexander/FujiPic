@@ -13,11 +13,12 @@ import (
 
 	"fujipic/internal/bucket"
 	"fujipic/internal/imagefile"
+	"fujipic/internal/model"
 	"fujipic/internal/storage"
 	"fujipic/internal/store"
 )
 
-var objectKeyPattern = regexp.MustCompile(`^i/\d{4}/\d{2}/[a-z2-7]{26}(\.(jpg|png|gif|webp|avif|bmp|tiff|svg|raw|nef|dng|cr2)|-[A-Za-z0-9_-]{22}\.preview\.png)$`)
+var objectKeyPattern = regexp.MustCompile(`^i/\d{4}/\d{2}/[a-z2-7]{26}(\.(jpg|png|gif|webp|avif|bmp|tiff|svg|raw|nef|dng|cr2)|-[A-Za-z0-9_-]{22}\.(preview|thumb)\.png)$`)
 
 func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 	key := "i/" + r.PathValue("key")
@@ -25,9 +26,18 @@ func (s *Server) handleImage(w http.ResponseWriter, r *http.Request) {
 		imageNotFound(w)
 		return
 	}
-	img, err := s.store.ImageByObjectKey(r.Context(), key)
-	if strings.HasSuffix(key, ".preview.png") {
+	// Purges address canonical URLs; never cache separate query/escaped variants.
+	if r.URL.RawQuery != "" || r.URL.ForceQuery || r.URL.EscapedPath() != "/"+key {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, "/"+key, http.StatusTemporaryRedirect)
+		return
+	}
+	var img *model.Image
+	var err error
+	if strings.HasSuffix(key, ".preview.png") || strings.HasSuffix(key, ".thumb.png") {
 		img, err = s.store.PreviewImage(r.Context(), key)
+	} else {
+		img, err = s.store.ImageByObjectKey(r.Context(), key)
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {

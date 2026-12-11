@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -52,28 +53,31 @@ func (m *Media) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m.runOnceSafe(ctx)
+			for ctx.Err() == nil && m.runOnceSafe(ctx) {
+			}
 		}
 	}
 }
 
-func (m *Media) runOnceSafe(ctx context.Context) {
+func (m *Media) runOnceSafe(ctx context.Context) bool {
 	defer func() {
 		if r := recover(); r != nil {
 			m.log().Error("media worker panic", "panic", r, "stack", string(debug.Stack()))
 		}
 	}()
-	m.RunOnce(ctx)
+	return m.RunOnce(ctx)
 }
 
-func (m *Media) RunOnce(ctx context.Context) {
+func (m *Media) RunOnce(ctx context.Context) bool {
 	j, err := m.Store.ClaimMedia(ctx)
 	if errors.Is(err, store.ErrNotFound) {
-		return
+		// Limit historical work to one item per idle tick.
+		m.backfillOne(ctx)
+		return false
 	}
 	if err != nil {
 		m.log().Error("claim preview", "err", err)
-		return
+		return false
 	}
 	jobCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	err = m.process(jobCtx, *j)
@@ -86,13 +90,24 @@ func (m *Media) RunOnce(ctx context.Context) {
 			if e := m.Store.DeferPreview(cleanup, *j); e != nil && !errors.Is(e, store.ErrConflict) {
 				m.log().Error("defer busy preview", "err", e)
 			}
-			return
+			return false
 		}
 		permanent := errors.Is(err, imagefile.ErrUnsupported) || errors.Is(err, imagefile.ErrDimensions) || errors.Is(err, imagefile.ErrTooLarge)
-		if e := m.Store.FailPreview(cleanup, *j, permanent); e != nil && !errors.Is(e, store.ErrConflict) {
+		reason := "temporary"
+		switch {
+		case permanent:
+			reason = "unsupported"
+		case errors.Is(err, store.ErrQuotaExceeded):
+			reason = "quota"
+		case errors.Is(err, store.ErrBucketCapacity):
+			reason = "capacity"
+		}
+		if e := m.Store.FailPreviewWithReason(cleanup, *j, reason, permanent); e != nil && !errors.Is(e, store.ErrConflict) {
 			m.log().Error("record preview failure", "err", e)
 		}
+		return false
 	}
+	return true
 }
 
 func (m *Media) process(ctx context.Context, j store.MediaJob) error {
@@ -152,7 +167,21 @@ func (m *Media) process(ctx context.Context, j store.MediaJob) error {
 	}
 	defer info.Cleanup()
 	key := strings.TrimSuffix(img.ObjectKey, "."+imagefile.ExtendedFormat(img.ObjectKey)) + "-" + id.Random(16) + ".preview.png"
-	if err := m.Store.ReservePreview(ctx, j, key, info.Size); err != nil {
+	thumb, err := galleryThumbnail(info)
+	if err != nil {
+		return err
+	}
+	thumbKey := ""
+	if len(thumb) > 0 {
+		thumbKey = strings.TrimSuffix(key, ".preview.png") + ".thumb.png"
+	}
+	err = m.Store.ReservePreviewPair(ctx, j, key, info.Size, thumbKey, int64(len(thumb)))
+	if len(thumb) > 0 && (errors.Is(err, store.ErrQuotaExceeded) || errors.Is(err, store.ErrBucketCapacity)) {
+		// A gallery optimization must not strand an otherwise publishable preview.
+		thumbKey = ""
+		err = m.Store.ReservePreview(ctx, j, key, info.Size)
+	}
+	if err != nil {
 		return err
 	}
 	output, err := os.Open(info.TempPath)
@@ -161,6 +190,9 @@ func (m *Media) process(ctx context.Context, j store.MediaJob) error {
 	}
 	defer output.Close()
 	err = objects.Put(ctx, key, output, info.Size, "image/png")
+	if err == nil && thumbKey != "" {
+		err = objects.Put(ctx, thumbKey, bytes.NewReader(thumb), int64(len(thumb)), "image/png")
+	}
 	if err == nil {
 		err = m.Store.CompletePreview(ctx, j)
 	}
@@ -169,8 +201,13 @@ func (m *Media) process(ctx context.Context, j store.MediaJob) error {
 		// flight. Re-enqueue after PUT returns, even when the job was removed.
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		if e := m.Store.AddPendingDelete(cleanup, key, img.BucketID); e != nil {
-			m.log().Error("queue abandoned preview", "key", key, "err", e)
+		for _, orphan := range []string{key, thumbKey} {
+			if orphan == "" {
+				continue
+			}
+			if e := m.Store.AddPendingDelete(cleanup, orphan, img.BucketID); e != nil {
+				m.log().Error("queue abandoned preview", "key", orphan, "err", e)
+			}
 		}
 	}
 	return err

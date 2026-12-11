@@ -37,7 +37,7 @@
   <div id="gallery" class="gallery">
     {{range .Images}}
     <figure class="thumb" data-id="{{.ID}}">
-      {{if .PreviewURL}}<a href="{{.PreviewURL}}" target="_blank" rel="noopener"><img src="{{.PreviewURL}}" alt="{{.Name}}" loading="lazy"></a>{{else}}<p class="empty" data-media-state="{{.ProcessingState}}">{{if eq .ProcessingState "failed"}}{{$.T "预览失败，原图仍可下载"}}{{else}}{{$.T "预览处理中"}}{{end}}</p>{{end}}
+      {{if .PreviewURL}}<a href="{{.PreviewURL}}" target="_blank" rel="noopener"><img src="{{or .ThumbnailURL .PreviewURL}}" alt="{{.Name}}" loading="lazy"></a>{{else}}<p class="empty" data-media-state="{{.ProcessingState}}">{{if eq .ProcessingState "failed"}}{{$.T .FailureMessage}}{{else}}{{$.T "预览处理中"}}{{end}}</p>{{end}}
       <figcaption>
         <span class="name" title="{{.Name}}">{{.Name}}</span>
         <span class="meta">{{.Width}}×{{.Height}} · {{formatBytes .SizeBytes}} · {{formatTime .CreatedAt}}</span>
@@ -52,6 +52,7 @@
           <button type="button" data-copy="{{markdownFor $name .}}" title="{{.}}">Markdown</button></fieldset>
           {{end}}
           <div class="card-footer"><a href="{{.OriginalURL}}" target="_blank" rel="noopener">{{$.T "下载原图"}}</a>
+          {{if .PreviewRetryable}}<form method="post" action="/images/{{.ID}}/preview/retry"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">{{$.T "重试预览"}}</button></form>{{end}}
           <button type="button" class="danger" data-delete="{{.ID}}">{{$.T "删除"}}</button></div>
         </div>
       </figcaption>

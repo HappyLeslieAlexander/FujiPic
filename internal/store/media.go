@@ -13,6 +13,9 @@ import (
 type MediaStatus struct {
 	State        string `json:"state"`
 	PreviewKey   string `json:"-"`
+	ThumbKey     string `json:"-"`
+	ThumbBytes   int64  `json:"-"`
+	Failure      string `json:"-"`
 	PreviewBytes int64  `json:"size"`
 }
 
@@ -35,7 +38,7 @@ func (s *Store) DeferPreview(ctx context.Context, j MediaJob) error {
 
 func (s *Store) MediaStatus(ctx context.Context, imageID string) (MediaStatus, error) {
 	var m MediaStatus
-	err := s.db.QueryRowContext(ctx, `SELECT state,preview_key,preview_bytes FROM media_jobs WHERE image_id=?`, imageID).Scan(&m.State, &m.PreviewKey, &m.PreviewBytes)
+	err := s.db.QueryRowContext(ctx, `SELECT state,preview_key,preview_bytes-thumb_bytes,thumb_key,thumb_bytes,error FROM media_jobs WHERE image_id=?`, imageID).Scan(&m.State, &m.PreviewKey, &m.PreviewBytes, &m.ThumbKey, &m.ThumbBytes, &m.Failure)
 	if isNoRows(err) {
 		return MediaStatus{State: "ready"}, nil
 	}
@@ -44,7 +47,7 @@ func (s *Store) MediaStatus(ctx context.Context, imageID string) (MediaStatus, e
 
 func (s *Store) PreviewImage(ctx context.Context, key string) (*model.Image, error) {
 	var imageID string
-	err := s.db.QueryRowContext(ctx, `SELECT image_id FROM media_jobs WHERE preview_key=? AND state='ready'`, key).Scan(&imageID)
+	err := s.db.QueryRowContext(ctx, `SELECT image_id FROM media_jobs WHERE state='ready' AND ((preview_key<>'' AND preview_key=?) OR (thumb_key<>'' AND thumb_key=?))`, key, key).Scan(&imageID)
 	if isNoRows(err) {
 		return nil, ErrNotFound
 	}
@@ -62,10 +65,13 @@ func (s *Store) PreviewImage(ctx context.Context, key string) (*model.Image, err
 	if err != nil {
 		return nil, err
 	}
-	if m.State != "ready" || m.PreviewKey != key {
+	if m.State != "ready" || (m.PreviewKey != key && m.ThumbKey != key) {
 		return nil, ErrNotFound
 	}
 	img.ObjectKey, img.MIME, img.SizeBytes = key, "image/png", m.PreviewBytes
+	if key == m.ThumbKey {
+		img.SizeBytes = m.ThumbBytes
+	}
 	return img, nil
 }
 
@@ -128,16 +134,19 @@ func (s *Store) claimMediaOnce(ctx context.Context) (*MediaJob, bool, error) {
 
 // Release an abandoned reservation and durably queue its unique object key.
 func releaseMediaTx(ctx context.Context, tx *sql.Tx, imageID string) error {
-	var key, user, bucket string
+	var key, thumb, user, bucket string
 	var size int64
-	err := tx.QueryRowContext(ctx, `SELECT j.preview_key,j.preview_bytes,i.user_id,COALESCE(NULLIF(i.bucket_id,''),'bkt_default') FROM media_jobs j JOIN images i ON i.id=j.image_id WHERE j.image_id=?`, imageID).Scan(&key, &size, &user, &bucket)
+	err := tx.QueryRowContext(ctx, `SELECT j.preview_key,j.thumb_key,j.preview_bytes,i.user_id,COALESCE(NULLIF(i.bucket_id,''),'bkt_default') FROM media_jobs j JOIN images i ON i.id=j.image_id WHERE j.image_id=?`, imageID).Scan(&key, &thumb, &size, &user, &bucket)
 	if isNoRows(err) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if key != "" {
+	for _, key := range []string{key, thumb} {
+		if key == "" {
+			continue
+		}
 		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO pending_deletes(object_key,bucket_id,created_at) VALUES(?,?,?)`, key, bucket, now()); err != nil {
 			return err
 		}
@@ -148,41 +157,53 @@ func releaseMediaTx(ctx context.Context, tx *sql.Tx, imageID string) error {
 	if _, err = tx.ExecContext(ctx, `UPDATE storage_buckets SET used_bytes=MAX(0,used_bytes-?) WHERE id=?`, size, bucket); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE media_jobs SET preview_key='',preview_bytes=0 WHERE image_id=?`, imageID)
+	_, err = tx.ExecContext(ctx, `UPDATE media_jobs SET preview_key='',preview_bytes=0,thumb_key='',thumb_bytes=0 WHERE image_id=?`, imageID)
 	return err
 }
 
 func (s *Store) ReservePreview(ctx context.Context, j MediaJob, key string, size int64) error {
-	if size <= 0 {
+	return s.ReservePreviewPair(ctx, j, key, size, "", 0)
+}
+
+func (s *Store) ReservePreviewPair(ctx context.Context, j MediaJob, key string, size int64, thumb string, thumbSize int64) error {
+	if size <= 0 || thumbSize < 0 || (thumb == "") != (thumbSize == 0) || size > math.MaxInt64-thumbSize {
 		return ErrQuotaExceeded
 	}
+	size += thumbSize
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE media_jobs SET preview_key=?,preview_bytes=? WHERE image_id=? AND lease=? AND lease_until>? AND state='processing' AND preview_key='' AND EXISTS(SELECT 1 FROM images WHERE id=? AND deleted_at IS NULL)`, key, size, j.ImageID, j.Lease, now(), j.ImageID)
+	res, err := tx.ExecContext(ctx, `UPDATE media_jobs SET preview_key=?,preview_bytes=?,thumb_key=?,thumb_bytes=? WHERE image_id=? AND lease=? AND lease_until>? AND state='processing' AND preview_key='' AND EXISTS(SELECT 1 FROM images WHERE id=? AND deleted_at IS NULL)`, key, size, thumb, thumbSize, j.ImageID, j.Lease, now(), j.ImageID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return ErrConflict
 	}
-	res, err = tx.ExecContext(ctx, `UPDATE users SET used_bytes=used_bytes+? WHERE id=(SELECT user_id FROM images WHERE id=?) AND status='active' AND quota_bytes>=0 AND used_bytes<=? AND used_bytes<=quota_bytes-?`, size, j.ImageID, math.MaxInt64-size, size)
+	if err := chargePreviewBytes(ctx, tx, j.ImageID, size); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func chargePreviewBytes(ctx context.Context, tx *sql.Tx, imageID string, size int64) error {
+	res, err := tx.ExecContext(ctx, `UPDATE users SET used_bytes=used_bytes+? WHERE id=(SELECT user_id FROM images WHERE id=?) AND status='active' AND quota_bytes>=0 AND used_bytes<=? AND used_bytes<=quota_bytes-?`, size, imageID, math.MaxInt64-size, size)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return ErrQuotaExceeded
 	}
-	res, err = tx.ExecContext(ctx, `UPDATE storage_buckets SET used_bytes=used_bytes+? WHERE id=(SELECT COALESCE(NULLIF(bucket_id,''),'bkt_default') FROM images WHERE id=?) AND enabled=1 AND used_bytes<=? AND (max_bytes=0 OR used_bytes<=max_bytes-?)`, size, j.ImageID, math.MaxInt64-size, size)
+	res, err = tx.ExecContext(ctx, `UPDATE storage_buckets SET used_bytes=used_bytes+? WHERE id=(SELECT COALESCE(NULLIF(bucket_id,''),'bkt_default') FROM images WHERE id=?) AND enabled=1 AND used_bytes<=? AND (max_bytes=0 OR used_bytes<=max_bytes-?)`, size, imageID, math.MaxInt64-size, size)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return ErrBucketCapacity
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) CompletePreview(ctx context.Context, j MediaJob) error {
@@ -197,12 +218,20 @@ func (s *Store) CompletePreview(ctx context.Context, j MediaJob) error {
 }
 
 func (s *Store) FailPreview(ctx context.Context, j MediaJob, permanent bool) error {
+	reason := "temporary"
+	if permanent {
+		reason = "unsupported"
+	}
+	return s.FailPreviewWithReason(ctx, j, reason, permanent)
+}
+
+func (s *Store) FailPreviewWithReason(ctx context.Context, j MediaJob, reason string, permanent bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `UPDATE media_jobs SET error='preview unavailable' WHERE image_id=? AND lease=? AND state='processing'`, j.ImageID, j.Lease)
+	res, err := tx.ExecContext(ctx, `UPDATE media_jobs SET error=? WHERE image_id=? AND lease=? AND state='processing'`, reason, j.ImageID, j.Lease)
 	if err != nil {
 		return err
 	}
@@ -226,8 +255,8 @@ func (s *Store) FailPreview(ctx context.Context, j MediaJob, permanent bool) err
 // Called inside the normal deletion transaction for both individual and batch
 // deletion. Reservations are released once, and a converter loses its lease.
 func deleteMediaTx(ctx context.Context, tx *sql.Tx, imageID string, bases []string) error {
-	var key string
-	err := tx.QueryRowContext(ctx, `SELECT preview_key FROM media_jobs WHERE image_id=?`, imageID).Scan(&key)
+	var key, thumb string
+	err := tx.QueryRowContext(ctx, `SELECT preview_key,thumb_key FROM media_jobs WHERE image_id=?`, imageID).Scan(&key, &thumb)
 	if isNoRows(err) {
 		return nil
 	}
@@ -235,7 +264,10 @@ func deleteMediaTx(ctx context.Context, tx *sql.Tx, imageID string, bases []stri
 		return err
 	}
 	for _, base := range bases {
-		if base != "" && key != "" {
+		for _, key := range []string{key, thumb} {
+			if base == "" || key == "" {
+				continue
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO cdn_purges(url,created_at) VALUES(?,?)`, strings.TrimRight(base, "/")+"/"+key, now()); err != nil {
 				return err
 			}
@@ -245,5 +277,19 @@ func deleteMediaTx(ctx context.Context, tx *sql.Tx, imageID string, bases []stri
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM media_jobs WHERE image_id=?`, imageID)
+	return err
+}
+
+// Retry only recoverable failures owned by the signed-in user. The conditional
+// update prevents duplicate enqueues and racing a deletion or an active lease.
+func (s *Store) RetryPreview(ctx context.Context, userID, imageID string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE media_jobs SET state='pending', attempts=0, next_attempt=0, error='' WHERE image_id=? AND state='failed' AND error IN ('temporary','quota','capacity','attempt limit','preview unavailable') AND EXISTS (SELECT 1 FROM images WHERE id=? AND user_id=? AND deleted_at IS NULL)`, imageID, imageID, userID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		return ErrNotFound
+	}
 	return err
 }

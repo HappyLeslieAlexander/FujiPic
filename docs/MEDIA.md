@@ -6,6 +6,7 @@ JPEG、PNG、GIF、WebP 保留现有处理方式。启用 `MEDIA_SOCKET` 后支�
 
 - 原始字节保留，按用户 SHA-256 去重；所有新增格式的原图通过 `application/octet-stream`、`attachment`、`nosniff`、`CSP sandbox` 下载。
 - 后台生成最长边 2048px、最大 16 MiB 的 PNG 网页预览，透明度保留。复制图片链接/Markdown 使用预览，不嵌入原始 SVG 或 RAW。
+- 图库卡片优先加载最长边 480px 的 PNG 缩略图。它由已验证的大预览生成，不会再次解码原始上传。旧预览、小图、缩略图未节省字节或可用配额仅够大预览时，直接使用大预览。两种尺寸独立缓存，随原图删除并刷新所有配置的图片域名。
 - TIFF 只渲染第一页，不枚举或转换其他页；完整多页数据仍在原文件中。
 - RAW 使用 LibRaw 完整解码，按相机白平衡、无自动增亮、sRGB 生成 8-bit 预览。效果不承诺等同相机直出/Lightroom。`.raw` 是路由提示，不接受任意字节；NEF/DNG/CR2 额外验证容器标记。
 - 静态 AVIF 以 Pillow/底层解码库支持范围为准；动画 AVIF 拒绝。HDR/高位深的网页预览不保证保留原始动态范围，原图不变。
@@ -26,7 +27,7 @@ Go 主服务不加载新增的原生解码器。`converter/` 是无网络、无�
 
 ## 启用
 
-现有数据库升级到 migration 0009；新增表不改写旧图片文件或 URL。先备份数据库与当前镜像。
+升级前先备份数据库与当前镜像。迁移 0013 将旧版已发布、缺少缩略图的扩展格式预览加入持久队列。启用媒体 worker 后，优先处理新预览，每个空闲轮次补一张旧图，直接从已有 PNG 生成，不重写原图或大预览的 URL。小图或缩放后未节省字节时跳过；读取失败或配额不足时最多尝试三次，期间图库继续显示大预览。可用 `SELECT COUNT(*) FROM thumbnail_backfill` 查看剩余任务数（含等待重试的任务）。普通 JPEG/PNG/GIF/WebP 沿用原有路径。
 
 ```bash
 docker compose --env-file /etc/fujipic/fujipic.env \
@@ -49,6 +50,7 @@ docker compose --env-file /etc/fujipic/fujipic.env \
 
 - `original_url`：原图地址。
 - `preview_url`：预览完成时才出现；旧格式等于原图地址。
+- `thumbnail_url`：有独立图库缩略图时才返回。`preview_failure` 和 `preview_retryable` 描述后台处理失败；可恢复的失败可在自己的图库中重试，不需重传原图。
 - `processing_state`：`pending` / `processing` / `ready` / `failed`。
 - 扩展格式未生成预览时上传响应 `markdown` / `html` 为空。
 

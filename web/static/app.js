@@ -130,13 +130,14 @@
       link.target = "_blank";
       link.rel = "noopener";
       const image = el("img");
-      image.src = displayURL;
+      image.src = img.thumbnail_url || displayURL;
       image.alt = img.name || "";
       image.loading = "lazy";
       link.append(image);
       media = link;
     } else {
-      const empty = el("p", "empty", t(img.processing_state === "failed" ? "预览失败，原图仍可下载" : "预览处理中"));
+      const reason = {quota: "预览空间不足，请释放配额后重试。", capacity: "存储桶空间不足，请联系管理员。", unsupported: "此文件无法生成预览，仍可下载原图。"}[img.preview_failure];
+      const empty = el("p", "empty", t(img.processing_state === "failed" ? reason || "预览失败，原图仍可下载" : "预览处理中"));
       if (img.processing_state) empty.dataset.mediaState = img.processing_state;
       media = empty;
     }
@@ -161,6 +162,17 @@
     for (const url of pending ? [] : img.alternate_urls || []) addPair(t("中国大陆优化"), url);
     const footer = el("div", "card-footer");
     footer.append(original, deleteButton(img.id));
+    if (img.preview_retryable) {
+      const form = el("form");
+      form.method = "post";
+      form.action = `/images/${encodeURIComponent(img.id)}/preview/retry`;
+      const token = el("input");
+      token.type = "hidden";
+      token.name = "csrf";
+      token.value = csrf;
+      form.append(token, el("button", "", t("重试预览")));
+      footer.append(form);
+    }
     actions.append(footer);
     caption.append(name, meta, actions);
     figure.append(media, caption);

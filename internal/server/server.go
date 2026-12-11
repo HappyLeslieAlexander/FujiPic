@@ -165,6 +165,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /logout", s.handleLogout)
 	mux.HandleFunc("POST /language", s.handleLanguage)
 	mux.HandleFunc("GET /dashboard", s.handleDashboard)
+	mux.HandleFunc("POST /images/{id}/preview/retry", s.handlePreviewRetry)
 	mux.HandleFunc("POST /upload", s.handleWebUpload)
 	mux.HandleFunc("GET /settings", s.handleSettings)
 	mux.HandleFunc("POST /settings/sessions/revoke-others", s.handleSessionRevoke)

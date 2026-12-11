@@ -41,7 +41,8 @@ func TestPreviewLifecycleAndAtomicDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := "i/2026/11/preview.png"
-	if err := s.ReservePreview(ctx, *j, key, 30); err != nil {
+	thumb := "i/2026/11/thumb.png"
+	if err := s.ReservePreviewPair(ctx, *j, key, 30, thumb, 10); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.PreviewImage(ctx, key); !errors.Is(err, ErrNotFound) {
@@ -58,7 +59,7 @@ func TestPreviewLifecycleAndAtomicDeletion(t *testing.T) {
 	}
 	u, _ := s.UserByID(ctx, img.UserID)
 	b, _ := s.StorageBucketByID(ctx, img.BucketID)
-	if u.UsedBytes != 130 || b.UsedBytes != 130 {
+	if u.UsedBytes != 140 || b.UsedBytes != 140 {
 		t.Fatalf("usage %d/%d", u.UsedBytes, b.UsedBytes)
 	}
 	p, err := s.PreviewImage(ctx, key)
@@ -79,12 +80,42 @@ func TestPreviewLifecycleAndAtomicDeletion(t *testing.T) {
 		t.Fatal("deleted preview visible", err)
 	}
 	pending, err := s.PendingDeletes(ctx, 20)
-	if err != nil || len(pending) != 2 {
+	if err != nil || len(pending) != 3 {
 		t.Fatal(pending, err)
 	}
 	purges, err := s.PendingCDNPurges(ctx, 20)
-	if err != nil || len(purges) != 4 {
+	if err != nil || len(purges) != 6 {
 		t.Fatal(purges, err)
+	}
+}
+
+func TestRetryPreviewChecksOwnerAndState(t *testing.T) {
+	s, img := mediaFixture(t)
+	ctx := context.Background()
+	for _, reason := range []string{"unsupported", "quota"} {
+		if _, err := s.db.Exec(`UPDATE media_jobs SET state='failed',error=?,attempts=3 WHERE image_id=?`, reason, img.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RetryPreview(ctx, "another-user", img.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatal("non-owner retry", err)
+		}
+		err := s.RetryPreview(ctx, img.UserID, img.ID)
+		if reason == "unsupported" {
+			if !errors.Is(err, ErrNotFound) {
+				t.Fatal("permanent failure retry", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RetryPreview(ctx, img.UserID, img.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatal("duplicate retry", err)
+		}
+		job, err := s.ClaimMedia(ctx)
+		if err != nil || job.Attempts != 1 {
+			t.Fatal("retry did not start fresh", job, err)
+		}
 	}
 }
 
